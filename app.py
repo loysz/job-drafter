@@ -1,0 +1,1093 @@
+"""Streamlit Web Dashboard for IT Executive Job Drafter.
+
+Features:
+  - Double-click launch via `Run Job Drafter.bat` (no PowerShell needed).
+  - Sidebar settings form persisted directly to `.env` (UTF-8).
+  - Optional PDF resume upload right from the browser.
+  - Two workflow modes:
+      1. Review & Edit first (preview/edit email before clicking Create Gmail Draft).
+      2. 1-Click Auto-Draft (automatically creates Gmail Drafts up to MAX_DRAFTS).
+  - Strictly DRAFT-ONLY: uses `gmail.compose` and `users().drafts().create` only.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from config import (
+    BASE_DIR,
+    Settings,
+    load_settings,
+    save_env_updates,
+)
+from db import JobDatabase
+from drafter import GmailDrafter
+from main import _load_existing_manual_apply_keys, append_manual_apply_row
+from matcher import JobMatcher, extract_application_email, parse_resume_pdf
+from scraper import find_excluded_title_keyword, scrape_all_jobs
+
+logger = logging.getLogger("job_drafter.gui")
+
+DEFAULT_MODEL_OPTIONS = [
+    "gemini-helium",
+    "gemini-3.5-flash-lite",
+    "gemini-4-neon",
+]
+ALL_JOB_SITES = ["indeed", "linkedin", "glassdoor"]
+MODE_REVIEW = "Review & Pilih Dulu (Preview & Edit sebelum masuk Gmail Drafts)"
+MODE_AUTODRAFT = "1-Klik Auto-Draft Terus (Terus buat Gmail Drafts — tak pernah auto-hantar)"
+
+
+def _parse_text_list(raw: str) -> list[str]:
+    """Parse newline- or comma-separated text into a clean list of non-empty values."""
+    items: list[str] = []
+    for chunk in raw.replace("\r", "\n").split("\n"):
+        for part in chunk.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items
+
+
+def _is_valid_http_url(url: str) -> bool:
+    return url.startswith(("http://", "https://"))
+
+
+def _queue_manual_apply(
+    settings: Settings,
+    db: JobDatabase,
+    *,
+    job_id: int,
+    row_data: dict[str, Any],
+) -> bool:
+    existing_keys = _load_existing_manual_apply_keys(settings.manual_apply_csv)
+    appended = append_manual_apply_row(
+        settings.manual_apply_csv,
+        row_data,
+        existing_keys,
+    )
+    db.update_status(
+        job_id=job_id,
+        status="manual_apply",
+        status_reason=(
+            "queued_manual_apply_csv" if appended else "already_in_manual_apply_csv"
+        ),
+    )
+    return appended
+
+
+def _create_single_draft(
+    settings: Settings,
+    db: JobDatabase,
+    *,
+    job_id: int,
+    to_email: str,
+    subject: str,
+    body: str,
+    drafter: GmailDrafter | None = None,
+) -> tuple[bool, str]:
+    """Save edits to SQLite, create a Gmail Draft, and update job status."""
+    cleaned_to = to_email.strip()
+    cleaned_subject = subject.strip()
+    cleaned_body = body.strip()
+
+    if not cleaned_to or "@" not in cleaned_to:
+        return False, "Email HR tidak sah. Sila masukkan alamat email yang betul."
+    if not cleaned_subject:
+        return False, "Subjek email tidak boleh kosong."
+    if not cleaned_body:
+        return False, "Isi email tidak boleh kosong."
+
+    db.update_draft_fields(
+        job_id=job_id,
+        extracted_email=cleaned_to,
+        email_subject=cleaned_subject,
+        email_body=cleaned_body,
+    )
+
+    active_drafter = drafter or GmailDrafter(
+        credentials_path=settings.credentials_path,
+        token_path=settings.token_path,
+        resume_path=settings.resume_path,
+    )
+
+    try:
+        draft_id = active_drafter.create_draft(
+            to_email=cleaned_to,
+            subject=cleaned_subject,
+            body=cleaned_body,
+        )
+    except Exception as exc:
+        db.update_status(
+            job_id=job_id,
+            status="error",
+            status_reason=f"Gmail draft error: {exc}",
+        )
+        return False, f"Gagal buat Gmail Draft: {exc}"
+
+    db.update_status(
+        job_id=job_id,
+        status="drafted",
+        status_reason="gmail_draft_created",
+        gmail_draft_id=draft_id,
+    )
+    return True, draft_id
+
+
+def _run_gui_pipeline(
+    settings: Settings,
+    *,
+    auto_draft: bool,
+    scrape_new: bool,
+    selected_sites: list[str],
+    selected_terms: list[str],
+    selected_locations: list[str],
+) -> dict[str, int]:
+    """Run scrape + dedup + Gemini matching + routing with live Streamlit progress."""
+    summary = {
+        "scraped_raw": 0,
+        "new_eligible": 0,
+        "duplicates": 0,
+        "title_filtered": 0,
+        "evaluated": 0,
+        "low_score": 0,
+        "pending_review": 0,
+        "drafted": 0,
+        "manual_apply": 0,
+        "errors": 0,
+    }
+
+    run_settings = replace(
+        settings,
+        sites=selected_sites,
+        search_terms=selected_terms,
+        locations=selected_locations,
+    )
+
+    with st.status(
+        "Sedang menjalankan carian & padanan kerja...", expanded=True
+    ) as status_box:
+        progress_bar = st.progress(0.0, text="Memulakan...")
+
+        resume_text = parse_resume_pdf(run_settings.resume_path)
+        st.write(
+            f"Resume dimuatkan: `{run_settings.resume_path.name}` ({len(resume_text)} aksara)."
+        )
+
+        with JobDatabase(run_settings.db_path) as db:
+            if scrape_new:
+                if not selected_sites or not selected_terms or not selected_locations:
+                    st.warning("Sila pilih sekurang-kurangnya 1 portal, kata kunci, dan lokasi.")
+                    status_box.update(
+                        label="Carian dibatalkan — penapis carian kosong.",
+                        state="error",
+                    )
+                    return summary
+
+                st.write(
+                    f"Fasa 1/3: Mencari kerja di **{', '.join(selected_sites)}** "
+                    f"(umur iklan ≤ {run_settings.hours_old} jam)..."
+                )
+
+                def _scrape_progress(done: int, total: int, message: str) -> None:
+                    frac = 0.45 * (done / max(1, total))
+                    progress_bar.progress(min(0.45, frac), text=f"Fasa 1/3: {message}")
+
+                scrape_result = scrape_all_jobs(
+                    run_settings,
+                    hours_old=run_settings.hours_old,
+                    on_progress=_scrape_progress,
+                )
+                summary["scraped_raw"] = len(scrape_result.jobs)
+                summary["errors"] += scrape_result.errors
+
+                if scrape_result.disabled_sites:
+                    st.warning(
+                        f"Portal dinyahaktifkan untuk run ini (konfigurasi tidak disokong): "
+                        f"{', '.join(scrape_result.disabled_sites)}"
+                    )
+
+                batch_urls: set[str] = set()
+                batch_hashes: set[str] = set()
+
+                for job in scrape_result.jobs:
+                    if (
+                        job.normalized_url in batch_urls
+                        or job.company_title_hash in batch_hashes
+                    ):
+                        summary["duplicates"] += 1
+                        continue
+                    if db.get_existing_job(
+                        job.normalized_url, job.company_title_hash
+                    ) is not None:
+                        summary["duplicates"] += 1
+                        batch_urls.add(job.normalized_url)
+                        batch_hashes.add(job.company_title_hash)
+                        continue
+
+                    batch_urls.add(job.normalized_url)
+                    batch_hashes.add(job.company_title_hash)
+
+                    excluded_kw = find_excluded_title_keyword(
+                        job.title, run_settings.excluded_title_keywords
+                    )
+                    if excluded_kw is not None:
+                        db.insert_job(
+                            job_url=job.job_url,
+                            normalized_url=job.normalized_url,
+                            company_title_hash=job.company_title_hash,
+                            site=job.site,
+                            title=job.title,
+                            company=job.company,
+                            location=job.location,
+                            date_posted=job.date_posted,
+                            description=job.description,
+                            status="skipped",
+                            status_reason=f"Title exclusion keyword: {excluded_kw}",
+                        )
+                        summary["title_filtered"] += 1
+                        continue
+
+                    extracted_email = extract_application_email(
+                        job.description, job.raw_emails
+                    )
+                    inserted = db.insert_job(
+                        job_url=job.job_url,
+                        normalized_url=job.normalized_url,
+                        company_title_hash=job.company_title_hash,
+                        site=job.site,
+                        title=job.title,
+                        company=job.company,
+                        location=job.location,
+                        date_posted=job.date_posted,
+                        description=job.description,
+                        extracted_email=extracted_email,
+                        status="scraped",
+                        status_reason="awaiting_evaluation",
+                    )
+                    if inserted is None:
+                        summary["duplicates"] += 1
+                    else:
+                        summary["new_eligible"] += 1
+
+                st.write(
+                    f"Fasa 1 siap: **{summary['scraped_raw']}** iklan dijumpai, "
+                    f"**{summary['new_eligible']}** kerja baru layak dinilai, "
+                    f"**{summary['duplicates']}** duplikasi & **{summary['title_filtered']}** ditapis tajuk."
+                )
+
+            pending_rows = db.get_pending_scraped_jobs()
+            total_pending = len(pending_rows)
+            if total_pending == 0:
+                progress_bar.progress(1.0, text="Tiada kerja baru untuk dinilai.")
+                status_box.update(
+                    label="Selesai — tiada kerja pending untuk dinilai.", state="complete"
+                )
+                return summary
+
+            st.write(
+                f"Fasa 2/3: Menilai **{total_pending}** kerja menggunakan Gemini (`{run_settings.gemini_model}`)..."
+            )
+            matcher: JobMatcher | None = None
+            drafter: GmailDrafter | None = None
+            start_frac = 0.45 if scrape_new else 0.05
+            span_frac = 0.95 - start_frac
+
+            for idx, row in enumerate(pending_rows, start=1):
+                job_id = int(row["id"])
+                title = str(row["title"])
+                company = str(row["company"])
+                location = str(row["location"])
+                site = str(row["site"])
+                date_posted = str(row["date_posted"])
+                job_url = str(row["job_url"])
+                description = str(row["description"])
+                extracted_email = row["extracted_email"] or extract_application_email(
+                    description
+                )
+
+                progress_bar.progress(
+                    min(0.95, start_frac + span_frac * ((idx - 1) / max(1, total_pending))),
+                    text=f"Fasa 2/3 ({idx}/{total_pending}): {title} @ {company or 'Unknown'}",
+                )
+
+                if row["score"] is None:
+                    if matcher is None:
+                        matcher = JobMatcher(run_settings, resume_text)
+                    try:
+                        evaluation = matcher.evaluate_job(
+                            title=title,
+                            company=company,
+                            location=location,
+                            site=site,
+                            date_posted=date_posted,
+                            description=description,
+                        )
+                    except Exception as exc:
+                        summary["errors"] += 1
+                        db.update_status(
+                            job_id=job_id,
+                            status="error",
+                            status_reason=f"Gemini error: {exc}",
+                        )
+                        st.warning(f"Ralat menilai '{title} @ {company}': {exc}")
+                        continue
+
+                    score = int(evaluation.score)
+                    schedule_flag = (evaluation.schedule_flag or "OK").strip() or "OK"
+                    fit_summary = evaluation.fit_summary.strip()
+                    email_subject = evaluation.email_subject.strip()
+                    email_body = evaluation.email_body.strip()
+
+                    db.update_evaluation(
+                        job_id=job_id,
+                        extracted_email=extracted_email,
+                        score=score,
+                        schedule_flag=schedule_flag,
+                        fit_summary=fit_summary,
+                        email_subject=email_subject,
+                        email_body=email_body,
+                    )
+                    summary["evaluated"] += 1
+                else:
+                    score = int(row["score"])
+                    schedule_flag = str(row["schedule_flag"] or "OK")
+                    fit_summary = str(row["fit_summary"] or "")
+                    email_subject = str(row["email_subject"] or "")
+                    email_body = str(row["email_body"] or "")
+
+                if score < run_settings.min_score:
+                    summary["low_score"] += 1
+                    db.update_status(
+                        job_id=job_id,
+                        status="skipped",
+                        status_reason=f"Score {score} < MIN_SCORE {run_settings.min_score}",
+                    )
+                    continue
+
+                if extracted_email:
+                    if auto_draft and summary["drafted"] < run_settings.max_drafts:
+                        if drafter is None:
+                            drafter = GmailDrafter(
+                                credentials_path=run_settings.credentials_path,
+                                token_path=run_settings.token_path,
+                                resume_path=run_settings.resume_path,
+                            )
+                        ok, detail = _create_single_draft(
+                            run_settings,
+                            db,
+                            job_id=job_id,
+                            to_email=extracted_email,
+                            subject=email_subject,
+                            body=email_body,
+                            drafter=drafter,
+                        )
+                        if ok:
+                            summary["drafted"] += 1
+                        else:
+                            summary["errors"] += 1
+                            st.warning(f"Gagal draft '{title} @ {company}': {detail}")
+                    else:
+                        summary["pending_review"] += 1
+                        db.update_status(
+                            job_id=job_id,
+                            status="scraped",
+                            status_reason="gui_pending_review",
+                        )
+                else:
+                    appended = _queue_manual_apply(
+                        run_settings,
+                        db,
+                        job_id=job_id,
+                        row_data={
+                            "title": title,
+                            "company": company,
+                            "location": location,
+                            "site": site,
+                            "date_posted": date_posted,
+                            "score": score,
+                            "schedule_flag": schedule_flag,
+                            "fit_summary": fit_summary,
+                            "job_url": job_url,
+                            "email_subject": email_subject,
+                        },
+                    )
+                    if appended:
+                        summary["manual_apply"] += 1
+
+        progress_bar.progress(1.0, text="Selesai!")
+        st.write(
+            f"Fasa 3/3 siap: **{summary['drafted']}** Gmail Draft dicipta, "
+            f"**{summary['pending_review']}** sedia untuk Review/Edit, "
+            f"**{summary['manual_apply']}** masuk Manual Apply, "
+            f"**{summary['low_score']}** skor rendah."
+        )
+        status_box.update(
+            label="Proses selesai! Semak keputusan dalam tab di bawah.",
+            state="complete",
+            expanded=False,
+        )
+
+    return summary
+
+
+def _render_sidebar(settings: Settings) -> None:
+    with st.sidebar:
+        st.header("Status Sistem")
+
+        if settings.gemini_api_key:
+            st.success("GEMINI_API_KEY: OK")
+        else:
+            st.error("GEMINI_API_KEY: Belum diisi")
+
+        if settings.resume_path.is_file():
+            st.success(f"Resume PDF: `{settings.resume_path.name}`")
+        else:
+            st.error(f"Resume PDF tiada: `{settings.resume_path.name}`")
+
+        if settings.token_path.is_file():
+            st.success("Gmail OAuth: Sudah disambung (`token.json`)")
+        elif settings.credentials_path.is_file():
+            st.info("Gmail OAuth: `credentials.json` sedia (login masa draft pertama)")
+        else:
+            st.warning("Gmail OAuth: `credentials.json` tidak dijumpai")
+
+        st.caption("Mod keselamatan: **Gmail Drafts sahaja** (`gmail.compose`).")
+        st.divider()
+
+        st.header("Tetapan (.env)")
+        model_options = list(DEFAULT_MODEL_OPTIONS)
+        if settings.gemini_model not in model_options:
+            model_options.insert(0, settings.gemini_model)
+
+        with st.form("settings_form"):
+            api_key_input = st.text_input(
+                "Gemini API Key",
+                value=settings.gemini_api_key,
+                type="password",
+                placeholder="AIza...",
+                help="Dapatkan dari Google AI Studio. Disimpan secara lokal dalam fail .env.",
+            )
+            model_input = st.selectbox(
+                "Gemini Model",
+                options=model_options,
+                index=model_options.index(settings.gemini_model),
+            )
+            sender_name_input = st.text_input(
+                "Nama Pengirim (Sign-off)",
+                value=settings.sender_name,
+            )
+            min_score_input = st.slider(
+                "Minimum Score",
+                min_value=1,
+                max_value=10,
+                value=max(1, min(10, settings.min_score)),
+            )
+            col_a, col_b = st.columns(2)
+            with col_a:
+                max_drafts_input = st.number_input(
+                    "Max Drafts",
+                    min_value=1,
+                    max_value=50,
+                    value=max(1, min(50, settings.max_drafts)),
+                )
+                results_input = st.number_input(
+                    "Results/Query",
+                    min_value=5,
+                    max_value=30,
+                    value=max(5, min(30, settings.results_per_query)),
+                )
+            with col_b:
+                hours_old_input = st.number_input(
+                    "Hours Old",
+                    min_value=12,
+                    max_value=336,
+                    value=max(12, min(336, settings.hours_old)),
+                )
+
+            sites_input = st.multiselect(
+                "Portal Kerja",
+                options=ALL_JOB_SITES,
+                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ALL_JOB_SITES,
+            )
+            search_terms_input = st.text_area(
+                "Kata Kunci Jawatan (satu baris satu / koma)",
+                value="\n".join(settings.search_terms),
+                height=120,
+            )
+            locations_input = st.text_area(
+                "Lokasi (satu baris satu / koma)",
+                value="\n".join(settings.locations),
+                height=100,
+            )
+
+            submitted = st.form_submit_button(
+                "Simpan Tetapan (Save Settings)",
+                type="primary",
+                width="stretch",
+            )
+            if submitted:
+                cleaned_terms = _parse_text_list(search_terms_input)
+                cleaned_locations = _parse_text_list(locations_input)
+                updates = {
+                    "GEMINI_API_KEY": api_key_input.strip(),
+                    "GEMINI_MODEL": model_input,
+                    "SENDER_NAME": sender_name_input.strip(),
+                    "MIN_SCORE": str(int(min_score_input)),
+                    "MAX_DRAFTS": str(int(max_drafts_input)),
+                    "HOURS_OLD": str(int(hours_old_input)),
+                    "RESULTS_PER_QUERY": str(int(results_input)),
+                    "JOB_SITES": ",".join(sites_input or ALL_JOB_SITES),
+                    "SEARCH_TERMS": ",".join(cleaned_terms or settings.search_terms),
+                    "LOCATIONS": ",".join(cleaned_locations or settings.locations),
+                }
+                save_env_updates(updates)
+                st.success("Tetapan berjaya disimpan ke .env!")
+                st.rerun()
+
+        with st.expander("Kemas Kini Resume PDF"):
+            uploaded_pdf = st.file_uploader(
+                "Upload PDF Resume baru (pilihan)",
+                type=["pdf"],
+                accept_multiple_files=False,
+            )
+            if uploaded_pdf is not None and st.button(
+                "Guna Resume Ini", width="stretch"
+            ):
+                safe_name = Path(uploaded_pdf.name).name
+                dest_path = (BASE_DIR / safe_name).resolve()
+                dest_path.write_bytes(uploaded_pdf.getvalue())
+                save_env_updates({"RESUME_FILE": safe_name})
+                st.success(f"Resume dikemas kini kepada `{safe_name}`!")
+                st.rerun()
+
+
+def _schedule_badge(flag: str) -> str:
+    cleaned = (flag or "OK").strip()
+    if cleaned.upper() == "OK":
+        return "🟢 Jadual OK"
+    return f"🟠 {cleaned}"
+
+
+def _render_pending_tab(settings: Settings, pending_review_rows: list[Any]) -> None:
+    st.subheader("Review & Edit Email Sebelum Masuk Gmail Drafts")
+    if not pending_review_rows:
+        st.info(
+            "Tiada kerja pending untuk disemak buat masa ini. "
+            "Klik **Mula Cari & Padankan Kerja** di atas untuk mula."
+        )
+        return
+
+    st.caption(
+        "Semak, edit penerima/subjek/isi email jika perlu, kemudian buat Gmail Draft "
+        "satu per satu atau tanda banyak sekaligus."
+    )
+
+    if st.button(
+        "Buat Gmail Draft untuk Semua yang Ditanda (Create Selected Drafts)",
+        type="primary",
+    ):
+        selected_rows = [
+            row
+            for row in pending_review_rows
+            if st.session_state.get(f"sel_{int(row['id'])}", True)
+        ]
+        if not selected_rows:
+            st.warning("Tiada kerja ditanda.")
+        else:
+            drafter = GmailDrafter(
+                credentials_path=settings.credentials_path,
+                token_path=settings.token_path,
+                resume_path=settings.resume_path,
+            )
+            ok_count = 0
+            err_count = 0
+            with JobDatabase(settings.db_path) as db:
+                for row in selected_rows:
+                    jid = int(row["id"])
+                    to_val = st.session_state.get(
+                        f"to_{jid}", str(row["extracted_email"] or "")
+                    )
+                    subj_val = st.session_state.get(
+                        f"subj_{jid}", str(row["email_subject"] or "")
+                    )
+                    body_val = st.session_state.get(
+                        f"body_{jid}", str(row["email_body"] or "")
+                    )
+                    ok, detail = _create_single_draft(
+                        settings,
+                        db,
+                        job_id=jid,
+                        to_email=to_val,
+                        subject=subj_val,
+                        body=body_val,
+                        drafter=drafter,
+                    )
+                    if ok:
+                        ok_count += 1
+                    else:
+                        err_count += 1
+                        st.error(f"Gagal draft '{row['title']}': {detail}")
+            if ok_count:
+                st.success(
+                    f"Berjaya cipta **{ok_count}** Gmail Draft! (Ralat: {err_count})"
+                )
+            st.rerun()
+
+    for row in pending_review_rows:
+        job_id = int(row["id"])
+        title = str(row["title"])
+        company = str(row["company"] or "Unknown Company")
+        location = str(row["location"] or "Not specified")
+        site = str(row["site"] or "")
+        date_posted = str(row["date_posted"] or "N/A")
+        job_url = str(row["job_url"] or "")
+        score = int(row["score"] or 0)
+        schedule_flag = str(row["schedule_flag"] or "OK")
+        fit_summary = str(row["fit_summary"] or "")
+        description = str(row["description"] or "")
+
+        header = (
+            f"Skor {score}/10 | {title} @ {company} — "
+            f"{location} ({site})"
+        )
+        with st.expander(header, expanded=True):
+            top_left, top_right = st.columns([4, 1])
+            with top_left:
+                st.checkbox(
+                    "Pilih untuk Bulk Draft",
+                    value=True,
+                    key=f"sel_{job_id}",
+                )
+                st.markdown(
+                    f"**{_schedule_badge(schedule_flag)}** | "
+                    f"Tarikh: `{date_posted}` | Site: `{site}`"
+                )
+                st.write(f"**Fit Summary:** {fit_summary}")
+            with top_right:
+                if _is_valid_http_url(job_url):
+                    st.link_button("Buka Iklan Kerja", job_url, width="stretch")
+
+            to_val = st.text_input(
+                "To (Email HR)",
+                value=str(row["extracted_email"] or ""),
+                key=f"to_{job_id}",
+            )
+            subj_val = st.text_input(
+                "Subject",
+                value=str(row["email_subject"] or ""),
+                key=f"subj_{job_id}",
+            )
+            body_val = st.text_area(
+                "Email Body",
+                value=str(row["email_body"] or ""),
+                height=190,
+                key=f"body_{job_id}",
+            )
+
+            btn1, btn2, btn3 = st.columns([2, 1.5, 1])
+            with btn1:
+                if st.button(
+                    "Create Gmail Draft",
+                    key=f"draft_btn_{job_id}",
+                    type="primary",
+                    width="stretch",
+                ):
+                    with JobDatabase(settings.db_path) as db:
+                        ok, detail = _create_single_draft(
+                            settings,
+                            db,
+                            job_id=job_id,
+                            to_email=to_val,
+                            subject=subj_val,
+                            body=body_val,
+                        )
+                    if ok:
+                        st.success(f"Gmail Draft siap dicipta! (ID: `{detail}`)")
+                        st.rerun()
+                    else:
+                        st.error(detail)
+
+            with btn2:
+                if st.button(
+                    "Simpan Edit Sahaja",
+                    key=f"save_btn_{job_id}",
+                    width="stretch",
+                ):
+                    with JobDatabase(settings.db_path) as db:
+                        db.update_draft_fields(
+                            job_id=job_id,
+                            extracted_email=to_val.strip() or None,
+                            email_subject=subj_val.strip(),
+                            email_body=body_val.strip(),
+                        )
+                    st.toast("Perubahan disimpan ke jobs.db.")
+
+            with btn3:
+                if st.button(
+                    "Skip / Abaikan",
+                    key=f"skip_btn_{job_id}",
+                    width="stretch",
+                ):
+                    with JobDatabase(settings.db_path) as db:
+                        db.update_status(
+                            job_id=job_id,
+                            status="skipped",
+                            status_reason="Dismissed in GUI",
+                        )
+                    st.rerun()
+
+            with st.expander("Lihat Deskripsi Penuh Kerja", expanded=False):
+                st.text(description or "(Tiada deskripsi)")
+
+
+def _render_manual_tab(settings: Settings, manual_rows: list[Any]) -> None:
+    st.subheader("Manual Apply (Portal Kerja — Tiada Email HR Dijumpai)")
+
+    if settings.manual_apply_csv.is_file():
+        st.download_button(
+            label=f"Muat Turun {settings.manual_apply_csv.name}",
+            data=settings.manual_apply_csv.read_bytes(),
+            file_name=settings.manual_apply_csv.name,
+            mime="text/csv",
+        )
+
+    if not manual_rows:
+        st.info("Tiada kerja dalam senarai Manual Apply.")
+        return
+
+    for row in manual_rows:
+        job_id = int(row["id"])
+        title = str(row["title"])
+        company = str(row["company"] or "Unknown Company")
+        location = str(row["location"] or "Not specified")
+        site = str(row["site"] or "")
+        job_url = str(row["job_url"] or "")
+        score = int(row["score"] or 0)
+        schedule_flag = str(row["schedule_flag"] or "OK")
+        fit_summary = str(row["fit_summary"] or "")
+        email_subject = str(row["email_subject"] or "")
+        email_body = str(row["email_body"] or "")
+
+        with st.container(border=True):
+            c1, c2 = st.columns([4, 1])
+            with c1:
+                st.markdown(
+                    f"### Skor {score}/10 — {title} @ {company}"
+                )
+                st.markdown(
+                    f"Lokasi: **{location}** | Portal: `{site}` | "
+                    f"**{_schedule_badge(schedule_flag)}**"
+                )
+                st.write(f"**Fit Summary:** {fit_summary}")
+            with c2:
+                if _is_valid_http_url(job_url):
+                    st.link_button("Buka & Apply di Portal", job_url, width="stretch")
+
+            with st.expander("Copy Cover Note & Subject", expanded=False):
+                st.caption("Subjek:")
+                st.code(email_subject, language="text")
+                st.caption("Isi Surat / Cover Note:")
+                st.code(email_body, language="text")
+
+            m_col1, m_col2 = st.columns([3, 1.2])
+            with m_col1:
+                manual_email = st.text_input(
+                    "Jumpa email HR secara manual? Masukkan di sini:",
+                    placeholder="hr@company.com.my",
+                    key=f"manual_hr_{job_id}",
+                )
+            with m_col2:
+                st.write("")
+                st.write("")
+                if st.button(
+                    "Buat Gmail Draft",
+                    key=f"manual_draft_{job_id}",
+                    width="stretch",
+                ):
+                    with JobDatabase(settings.db_path) as db:
+                        ok, detail = _create_single_draft(
+                            settings,
+                            db,
+                            job_id=job_id,
+                            to_email=manual_email,
+                            subject=email_subject,
+                            body=email_body,
+                        )
+                    if ok:
+                        st.success(f"Ditukar ke Gmail Draft! (ID: `{detail}`)")
+                        st.rerun()
+                    else:
+                        st.error(detail)
+
+
+def _render_drafted_tab(drafted_rows: list[Any]) -> None:
+    st.subheader("Gmail Drafts Siap")
+    st.link_button(
+        "Buka Gmail Drafts Sekarang",
+        "https://mail.google.com/mail/u/0/#drafts",
+        type="primary",
+    )
+    st.caption(
+        "Semua email di bawah tersimpan sebagai Draf sahaja. "
+        "Semak di Gmail sebelum tekan Send secara manual."
+    )
+
+    if not drafted_rows:
+        st.info("Belum ada Gmail Draft dicipta lagi.")
+        return
+
+    for row in drafted_rows:
+        title = str(row["title"])
+        company = str(row["company"] or "Unknown Company")
+        score = int(row["score"] or 0)
+        to_email = str(row["extracted_email"] or "")
+        subject = str(row["email_subject"] or "")
+        draft_id = str(row["gmail_draft_id"] or "-")
+        updated_at = str(row["updated_at"] or "")
+        body = str(row["email_body"] or "")
+        job_url = str(row["job_url"] or "")
+
+        with st.expander(
+            f"✅ Skor {score}/10 | {title} @ {company} → {to_email} ({updated_at[:10]})",
+            expanded=False,
+        ):
+            st.markdown(f"- **Draft ID:** `{draft_id}`")
+            st.markdown(f"- **To:** `{to_email}`")
+            st.markdown(f"- **Subject:** {subject}")
+            st.markdown(f"- **Dikemas kini:** `{updated_at}`")
+            if _is_valid_http_url(job_url):
+                st.link_button("Buka Iklan Kerja", job_url)
+            st.text_area(
+                "Kandungan Draft",
+                value=body,
+                height=160,
+                disabled=True,
+                key=f"done_body_{int(row['id'])}",
+            )
+
+
+def _render_history_tab(settings: Settings, all_rows: list[Any]) -> None:
+    st.subheader("Sejarah & Semua Kerja")
+
+    col_f1, col_f2, col_f3 = st.columns([2, 2, 1.3])
+    with col_f1:
+        status_filter = st.multiselect(
+            "Tapis mengikut status",
+            options=["drafted", "manual_apply", "scraped", "skipped", "error"],
+            default=["drafted", "manual_apply", "scraped", "skipped", "error"],
+        )
+    with col_f2:
+        search_query = st.text_input(
+            "Cari tajuk atau syarikat",
+            placeholder="Contoh: Shah Alam / Support / Acme",
+        ).strip().lower()
+    with col_f3:
+        error_count = sum(1 for r in all_rows if r["status"] == "error")
+        st.write("")
+        if error_count > 0 and st.button(
+            f"Retry Semua Job Error ({error_count})",
+            width="stretch",
+        ):
+            with JobDatabase(settings.db_path) as db:
+                for row in all_rows:
+                    if row["status"] == "error":
+                        db.update_status(
+                            job_id=int(row["id"]),
+                            status="scraped",
+                            status_reason="retry_requested_in_gui",
+                        )
+            st.success(f"{error_count} job ralat telah direset ke status `scraped`.")
+            st.rerun()
+
+    filtered = []
+    for row in all_rows:
+        if status_filter and row["status"] not in status_filter:
+            continue
+        haystack = f"{row['title']} {row['company']} {row['location']}".lower()
+        if search_query and search_query not in haystack:
+            continue
+        filtered.append(
+            {
+                "Status": row["status"],
+                "Score": row["score"],
+                "Title": row["title"],
+                "Company": row["company"],
+                "Location": row["location"],
+                "Site": row["site"],
+                "HR Email": row["extracted_email"] or "",
+                "Schedule Flag": row["schedule_flag"] or "",
+                "Reason": row["status_reason"] or "",
+                "Updated": str(row["updated_at"] or "")[:19].replace("T", " "),
+            }
+        )
+
+    if filtered:
+        st.dataframe(pd.DataFrame(filtered), width="stretch", hide_index=True)
+    else:
+        st.info("Tiada rekod sepadan dengan penapis semasa.")
+
+    with st.expander("Pratonton Teks Resume yang Diekstrak", expanded=False):
+        if settings.resume_path.is_file():
+            try:
+                st.text(parse_resume_pdf(settings.resume_path))
+            except Exception as exc:
+                st.error(f"Gagal membaca resume PDF: {exc}")
+        else:
+            st.warning(f"Fail resume tidak dijumpai: {settings.resume_path}")
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="IT Executive Job Drafter",
+        page_icon="💼",
+        layout="wide",
+    )
+
+    settings = load_settings(override=True)
+    _render_sidebar(settings)
+
+    st.title("💼 IT Executive Job Drafter")
+    st.caption(
+        "Cari kerja IT Executive terkini → Padankan dengan resume guna Gemini → "
+        "Simpan sebagai **Gmail Drafts sahaja** (selamat, tiada penghantaran automatik)."
+    )
+
+    if not settings.gemini_api_key:
+        st.warning(
+            "**GEMINI_API_KEY belum diisi.** Buka panel sebelah kiri (**Tetapan**), "
+            "masukkan Gemini API Key anda, dan klik **Simpan Tetapan (Save Settings)**."
+        )
+
+    with JobDatabase(settings.db_path) as db:
+        counts = db.get_status_counts()
+        all_rows = db.list_jobs()
+
+    pending_review_rows = [
+        row
+        for row in all_rows
+        if row["status"] == "scraped"
+        and row["score"] is not None
+        and int(row["score"]) >= settings.min_score
+        and row["extracted_email"]
+    ]
+    unevaluated_rows = [
+        row for row in all_rows if row["status"] == "scraped" and row["score"] is None
+    ]
+    manual_rows = [row for row in all_rows if row["status"] == "manual_apply"]
+    drafted_rows = [row for row in all_rows if row["status"] == "drafted"]
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Menunggu Review / Draft", len(pending_review_rows))
+    m2.metric("Gmail Drafts Siap", counts["drafted"])
+    m3.metric("Manual Apply (Portal)", counts["manual_apply"])
+    m4.metric("Skipped / Tapis", counts["skipped"])
+    m5.metric("Errors", counts["error"])
+
+    st.divider()
+    st.subheader("Kawalan Carian & Padanan")
+
+    chosen_mode = st.radio(
+        "Pilih mod kerja:",
+        options=[MODE_REVIEW, MODE_AUTODRAFT],
+        index=0,
+        horizontal=True,
+    )
+    auto_draft_mode = chosen_mode == MODE_AUTODRAFT
+
+    with st.expander("Penapis Pantas (pilihan — ubah untuk carian lebih laju)", expanded=False):
+        q1, q2, q3 = st.columns(3)
+        with q1:
+            quick_sites = st.multiselect(
+                "Portal",
+                options=ALL_JOB_SITES,
+                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ALL_JOB_SITES,
+                key="quick_sites",
+            )
+        with q2:
+            quick_terms = st.multiselect(
+                "Kata Kunci",
+                options=settings.search_terms,
+                default=settings.search_terms,
+                key="quick_terms",
+            )
+        with q3:
+            quick_locations = st.multiselect(
+                "Lokasi",
+                options=settings.locations,
+                default=settings.locations,
+                key="quick_locations",
+            )
+
+    btn_col1, btn_col2 = st.columns([2.2, 1.8])
+    with btn_col1:
+        start_clicked = st.button(
+            "Mula Cari & Padankan Kerja (Start Scan)",
+            type="primary",
+            width="stretch",
+        )
+    with btn_col2:
+        retry_label = f"Nilai Semula Kerja Pending / Retry Errors ({len(unevaluated_rows) + counts['error']})"
+        retry_clicked = (
+            st.button(retry_label, width="stretch")
+            if (unevaluated_rows or counts["error"] > 0)
+            else False
+        )
+
+    if start_clicked or retry_clicked:
+        if not settings.gemini_api_key:
+            st.error("Sila masukkan GEMINI_API_KEY di panel kiri dahulu.")
+        elif not settings.resume_path.is_file():
+            st.error(f"Fail resume PDF tidak dijumpai: `{settings.resume_path}`")
+        else:
+            if retry_clicked and counts["error"] > 0:
+                with JobDatabase(settings.db_path) as db:
+                    for row in all_rows:
+                        if row["status"] == "error":
+                            db.update_status(
+                                job_id=int(row["id"]),
+                                status="scraped",
+                                status_reason="retry_requested_in_gui",
+                            )
+            summary = _run_gui_pipeline(
+                settings,
+                auto_draft=auto_draft_mode,
+                scrape_new=start_clicked,
+                selected_sites=quick_sites,
+                selected_terms=quick_terms,
+                selected_locations=quick_locations,
+            )
+            st.toast(
+                f"Siap! Draft: {summary['drafted']} | Review: {summary['pending_review']} | Manual: {summary['manual_apply']}"
+            )
+            st.rerun()
+
+    st.divider()
+
+    tab_review, tab_manual, tab_drafted, tab_history = st.tabs(
+        [
+            f"Review & Buat Gmail Draft ({len(pending_review_rows)})",
+            f"Manual Apply ({len(manual_rows)})",
+            f"Gmail Drafts Siap ({len(drafted_rows)})",
+            f"Sejarah & Semua Kerja ({len(all_rows)})",
+        ]
+    )
+
+    with tab_review:
+        _render_pending_tab(settings, pending_review_rows)
+    with tab_manual:
+        _render_manual_tab(settings, manual_rows)
+    with tab_drafted:
+        _render_drafted_tab(drafted_rows)
+    with tab_history:
+        _render_history_tab(settings, all_rows)
+
+
+if __name__ == "__main__":
+    main()

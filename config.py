@@ -1,0 +1,232 @@
+"""Configuration loader for the IT Executive job drafter CLI.
+
+Settings are loaded from `.env` in the workspace root via `python-dotenv`,
+with sensible defaults tailored for entry-to-mid level IT Executive roles
+in Selangor / Kuala Lumpur / Cyberjaya / Shah Alam / Rawang / Petaling Jaya.
+
+To change the Gemini model:
+  1. Preferred: set `GEMINI_MODEL=<model_name>` in your `.env` file.
+  2. Or update `DEFAULT_GEMINI_MODEL` below.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv, set_key
+
+BASE_DIR = Path(__file__).resolve().parent
+
+PLACEHOLDER_API_KEY = "your_gemini_api_key_here"
+
+# Default fast, balanced Gemini model supported by google-genai >= 3.8.0.
+# Alternatives you can set via GEMINI_MODEL in .env:
+#   - "gemini-3.5-flash-lite" (lowest cost, fastest for high throughput)
+#   - "gemini-4-neon"         (deeper reasoning, higher cost)
+DEFAULT_GEMINI_MODEL = "gemini-helium"
+
+DEFAULT_RESUME_FILENAME = "resume.pdf"
+
+DEFAULT_SITES = ["indeed", "linkedin", "glassdoor"]
+
+DEFAULT_SEARCH_TERMS = [
+    "IT Executive",
+    "IT Support Executive",
+    "IT Officer",
+    "IT Support Engineer",
+    "Junior System Administrator",
+    "Desktop Support Executive",
+]
+
+DEFAULT_LOCATIONS = [
+    "Selangor, Malaysia",
+    "Kuala Lumpur, Malaysia",
+    "Cyberjaya, Malaysia",
+    "Shah Alam, Malaysia",
+]
+
+DEFAULT_EXCLUDED_TITLE_KEYWORDS = [
+    "Senior",
+    "Lead",
+    "Manager",
+    "Head",
+    "Director",
+    "Principal",
+    "Architect",
+    "Intern",
+    "Internship",
+]
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "y", "on"}:
+        return True
+    if value in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return items if items else list(default)
+
+
+def _resolve_path(env_name: str, default_relative: str) -> Path:
+    raw = os.getenv(env_name)
+    target = Path(raw.strip()) if raw and raw.strip() else Path(default_relative)
+    if target.is_absolute():
+        return target
+    return (BASE_DIR / target).resolve()
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Typed application settings loaded from environment / `.env`."""
+
+    gemini_api_key: str
+    gemini_model: str
+    sender_name: str
+
+    min_score: int
+    max_drafts: int
+
+    hours_old: int
+    results_per_query: int
+    country_indeed: str
+    linkedin_fetch_description: bool
+    scrape_delay_seconds: float
+
+    gemini_delay_seconds: float
+    gemini_max_retries: int
+
+    resume_path: Path
+    db_path: Path
+    credentials_path: Path
+    token_path: Path
+    manual_apply_csv: Path
+    dry_run_preview_md: Path
+
+    sites: list[str] = field(default_factory=lambda: list(DEFAULT_SITES))
+    search_terms: list[str] = field(default_factory=lambda: list(DEFAULT_SEARCH_TERMS))
+    locations: list[str] = field(default_factory=lambda: list(DEFAULT_LOCATIONS))
+    excluded_title_keywords: list[str] = field(
+        default_factory=lambda: list(DEFAULT_EXCLUDED_TITLE_KEYWORDS)
+    )
+
+
+def _resolve_resume_path() -> Path:
+    """Resolve resume PDF path from RESUME_FILE, `resume.pdf`, or newest root PDF."""
+    raw = os.getenv("RESUME_FILE")
+    if raw and raw.strip():
+        return _resolve_path("RESUME_FILE", DEFAULT_RESUME_FILENAME)
+
+    default_path = (BASE_DIR / DEFAULT_RESUME_FILENAME).resolve()
+    if default_path.is_file():
+        return default_path
+
+    pdfs = sorted(
+        BASE_DIR.glob("*.pdf"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if pdfs:
+        return pdfs[0].resolve()
+
+    return default_path
+
+
+def is_placeholder_api_key(value: str | None) -> bool:
+    """Return True if `value` is empty or the `.env.example` placeholder token."""
+    cleaned = (value or "").strip()
+    return not cleaned or cleaned.lower() == PLACEHOLDER_API_KEY
+
+
+def load_settings(
+    env_path: Path | None = None,
+    *,
+    override: bool = False,
+) -> Settings:
+    """Load settings from `.env` (if present) and environment variables."""
+    target_env = env_path if env_path is not None else BASE_DIR / ".env"
+    load_dotenv(dotenv_path=target_env, override=override, encoding="utf-8")
+
+    raw_api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    api_key = "" if is_placeholder_api_key(raw_api_key) else raw_api_key
+
+    return Settings(
+        gemini_api_key=api_key,
+        gemini_model=(os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL,
+        sender_name=(os.getenv("SENDER_NAME") or "").strip(),
+        min_score=_env_int("MIN_SCORE", 7),
+        max_drafts=_env_int("MAX_DRAFTS", 10),
+        hours_old=_env_int("HOURS_OLD", 72),
+        results_per_query=_env_int("RESULTS_PER_QUERY", 15),
+        country_indeed=(os.getenv("COUNTRY_INDEED") or "").strip() or "Malaysia",
+        linkedin_fetch_description=_env_bool("LINKEDIN_FETCH_DESCRIPTION", True),
+        scrape_delay_seconds=_env_float("SCRAPE_DELAY_SECONDS", 2.5),
+        gemini_delay_seconds=_env_float("GEMINI_DELAY_SECONDS", 1.0),
+        gemini_max_retries=_env_int("GEMINI_MAX_RETRIES", 4),
+        resume_path=_resolve_resume_path(),
+        db_path=_resolve_path("DB_FILE", "jobs.db"),
+        credentials_path=_resolve_path("GMAIL_CREDENTIALS_FILE", "credentials.json"),
+        token_path=_resolve_path("GMAIL_TOKEN_FILE", "token.json"),
+        manual_apply_csv=_resolve_path("MANUAL_APPLY_CSV", "manual_apply.csv"),
+        dry_run_preview_md=_resolve_path("DRY_RUN_PREVIEW_FILE", "dry_run_preview.md"),
+        sites=_env_list("JOB_SITES", DEFAULT_SITES),
+        search_terms=_env_list("SEARCH_TERMS", DEFAULT_SEARCH_TERMS),
+        locations=_env_list("LOCATIONS", DEFAULT_LOCATIONS),
+        excluded_title_keywords=_env_list(
+            "EXCLUDED_TITLE_KEYWORDS", DEFAULT_EXCLUDED_TITLE_KEYWORDS
+        ),
+    )
+
+
+def save_env_updates(
+    updates: dict[str, str],
+    env_path: Path | None = None,
+) -> Settings:
+    """Persist key/value settings into `.env` (UTF-8) and return reloaded `Settings`."""
+    target_env = env_path if env_path is not None else BASE_DIR / ".env"
+    if not target_env.is_file():
+        example_env = BASE_DIR / ".env.example"
+        target_env.parent.mkdir(parents=True, exist_ok=True)
+        if example_env.is_file():
+            target_env.write_text(
+                example_env.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        else:
+            target_env.write_text("", encoding="utf-8")
+
+    for key, value in updates.items():
+        set_key(str(target_env), key, str(value), quote_mode="never", encoding="utf-8")
+
+    return load_settings(target_env, override=True)

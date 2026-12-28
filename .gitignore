@@ -1,0 +1,33 @@
+# Secrets & OAuth credentials
+.env
+.env.*
+!.env.example
+credentials.json
+*client_secret*.json
+token.json
+*.pem
+*.key
+.streamlit/secrets.toml
+
+# Personal resume PDFs (never commit personal CVs / contact details)
+*.pdf
+
+# Runtime databases, exports & previews
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+manual_apply.csv
+*.csv
+dry_run_preview.md
+
+# Virtual environment, Python cache & OS files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
