@@ -337,6 +337,23 @@ def _is_daily_quota_exhausted(exc: Exception) -> bool:
     )
 
 
+def _parse_short_retry_seconds(exc: Exception) -> float | None:
+    """Extract short per-minute wait hints (e.g. `retry in 58s`), ignoring hours/days."""
+    lower = str(exc).lower()
+    if re.search(r"retry in \d+\s*h", lower):
+        return None
+    match = re.search(r"retry in (\d+(?:\.\d+)?)\s*s\b", lower)
+    if not match:
+        return None
+    try:
+        seconds = float(match.group(1))
+    except ValueError:
+        return None
+    if 1.0 <= seconds <= 65.0:
+        return min(65.0, seconds + 1.5)
+    return None
+
+
 def _is_retryable_api_error(exc: Exception) -> bool:
     if isinstance(exc, DailyQuotaExhaustedError):
         return False
@@ -398,8 +415,14 @@ class JobMatcher:
     def _pace_requests(self) -> None:
         if self.delay_seconds <= 0 or self._last_call_ts == 0.0:
             return
+        # Stay comfortably under gemini-3.5-flash-lite's 15 RPM Free Tier limit.
+        effective_delay = (
+            max(self.delay_seconds, 4.2)
+            if self.model == FALLBACK_GEMINI_MODEL
+            else self.delay_seconds
+        )
         elapsed = time.monotonic() - self._last_call_ts
-        remaining = self.delay_seconds - elapsed
+        remaining = effective_delay - elapsed
         if remaining > 0:
             time.sleep(remaining)
 
@@ -473,9 +496,13 @@ class JobMatcher:
 
                 if not _is_retryable_api_error(exc) or attempt >= self.max_retries:
                     raise
-                backoff = min(25.0, (4.0 * (2 ** (attempt - 1)))) * random.uniform(
-                    0.85, 1.15
-                )
+                hinted = _parse_short_retry_seconds(exc)
+                if hinted is not None:
+                    backoff = hinted
+                else:
+                    backoff = min(25.0, (4.0 * (2 ** (attempt - 1)))) * random.uniform(
+                        0.85, 1.15
+                    )
                 logger.warning(
                     "[WARN] Gemini transient error on attempt %d/%d (%s). Retrying in %.1fs...",
                     attempt,

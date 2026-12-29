@@ -112,9 +112,9 @@ Drop your resume PDF into this folder as `resume.pdf` (any `.pdf` filename works
 
 ### Option 1: Web Dashboard (Easiest — No Terminal Needed on Windows)
 
-On Windows 11, simply **double-click `Run Job Drafter.bat`**.
-- On first launch, it automatically sets up the Python environment and installs all packages.
-- Then it opens the dashboard right in your browser (keep the black terminal window open while using it).
+On Windows 11, you have two double-click options:
+- **`Run Job Drafter (Silent).vbs`** *(recommended)* — Opens the dashboard in your browser with **no black terminal window**. When finished, click **Matikan App (Stop Server)** at the bottom of the left sidebar.
+- **`Run Job Drafter.bat`** — Same dashboard with a visible terminal window (also auto-installs packages on first launch).
 
 *(On macOS/Linux, run `streamlit run app.py` inside your virtual environment.)*
 
@@ -123,11 +123,12 @@ Inside the dashboard *(note: UI labels mix simple English and Malay for Malaysia
 - **Two Modes**:
   1. **Review First** — Finds and scores jobs, then lets you edit the recipient, subject, and email body before clicking **Create Gmail Draft**.
   2. **1-Click Auto-Draft** — Finds, scores, and saves high-scoring matches straight into **Gmail Drafts** (still never sends emails).
-- **Four Tabs**:
+- **Five Tabs**:
   1. **Review & Create Gmail Draft** — High-scoring jobs with HR emails ready to check and save as drafts.
   2. **Manual Apply** — Jobs without an HR email, with portal links, a copyable cover note, CSV download, and a box to paste an HR email manually if you find one.
   3. **Gmail Drafts Siap** — Drafts already created, with a button to open Gmail Drafts.
   4. **History & All Jobs** — Search every job checked so far, retry errors, and preview the text extracted from your resume.
+  5. **Log Aktiviti** — View, filter (`WARN`/`ERROR`), download, or clear `app.log` directly in your browser.
 
 ### Option 2: Command Line (`main.py`)
 
@@ -175,8 +176,10 @@ python main.py --max-drafts 10
 
 ```text
 job-drafter/
-├── app.py                  # Web dashboard (Streamlit)
-├── Run Job Drafter.bat     # Windows double-click launcher
+├── app.py                        # Web dashboard (Streamlit)
+├── launch_gui.py                 # Background launcher for silent mode
+├── Run Job Drafter (Silent).vbs  # Windows double-click launcher (no black window)
+├── Run Job Drafter.bat           # Windows double-click launcher (with terminal)
 ├── main.py                 # Command-line version
 ├── config.py               # Loads/saves .env settings & finds your PDF resume
 ├── db.py                   # Local SQLite database (prevents duplicates)

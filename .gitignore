@@ -22,6 +22,8 @@ token.json
 manual_apply.csv
 *.csv
 dry_run_preview.md
+app.log
+*.log
 
 # Virtual environment, Python cache & OS files
 .venv/

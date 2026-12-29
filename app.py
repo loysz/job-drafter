@@ -13,7 +13,10 @@ Features:
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from dataclasses import replace
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +55,52 @@ DEFAULT_MODEL_OPTIONS = [
 ALL_JOB_SITES = ["indeed", "linkedin", "glassdoor"]
 MODE_REVIEW = "Review & Pilih Dulu (Preview & Edit sebelum masuk Gmail Drafts)"
 MODE_AUTODRAFT = "1-Klik Auto-Draft Terus (Terus buat Gmail Drafts — tak pernah auto-hantar)"
+
+
+def _configure_app_logging(log_path: Path) -> None:
+    """Attach a single rotating UTF-8 file handler (`app.log`) across Streamlit reruns."""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    target = str(log_path.resolve())
+    for existing in root.handlers:
+        if getattr(existing, "_job_drafter_file_handler", False) and getattr(
+            existing, "_job_drafter_log_target", ""
+        ) == target:
+            return
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        target,
+        maxBytes=1_000_000,
+        backupCount=2,
+        encoding="utf-8",
+    )
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s | %(levelname)-5s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    handler._job_drafter_file_handler = True  # type: ignore[attr-defined]
+    handler._job_drafter_log_target = target  # type: ignore[attr-defined]
+    root.addHandler(handler)
+
+
+class _StreamlitStatusLogHandler(logging.Handler):
+    """Forwards WARNING/ERROR logs into the active Streamlit status box live."""
+
+    def __init__(self, emit_fn) -> None:
+        super().__init__(level=logging.WARNING)
+        self._emit_fn = emit_fn
+        self.setFormatter(logging.Formatter("%(levelname)s | %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = self.format(record)
+            self._emit_fn(record.levelno, text)
+        except Exception:
+            pass
 
 
 def _parse_text_list(raw: str) -> list[str]:
@@ -197,81 +246,112 @@ def _run_gui_pipeline(
         "Sedang menjalankan carian & padanan kerja...", expanded=True
     ) as status_box:
         progress_bar = st.progress(0.0, text="Memulakan...")
+        log_container = st.container()
 
-        resume_text = parse_resume_pdf(run_settings.resume_path)
-        st.write(
-            f"Resume dimuatkan: `{run_settings.resume_path.name}` ({len(resume_text)} aksara)."
-        )
+        def _render_live_log(levelno: int, message: str) -> None:
+            if levelno >= logging.ERROR:
+                log_container.error(message)
+            else:
+                log_container.warning(message)
 
-        with JobDatabase(run_settings.db_path) as db:
-            if scrape_new:
-                if not selected_sites or not selected_terms or not selected_locations:
-                    st.warning("Sila pilih sekurang-kurangnya 1 portal, kata kunci, dan lokasi.")
-                    status_box.update(
-                        label="Carian dibatalkan — penapis carian kosong.",
-                        state="error",
-                    )
-                    return summary
+        live_handler = _StreamlitStatusLogHandler(_render_live_log)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(live_handler)
 
-                st.write(
-                    f"Fasa 1/3: Mencari kerja di **{', '.join(selected_sites)}** "
-                    f"(umur iklan ≤ {run_settings.hours_old} jam)..."
-                )
+        try:
+            resume_text = parse_resume_pdf(run_settings.resume_path)
+            st.write(
+                f"Resume dimuatkan: `{run_settings.resume_path.name}` ({len(resume_text)} aksara)."
+            )
 
-                def _scrape_progress(done: int, total: int, message: str) -> None:
-                    frac = 0.45 * (done / max(1, total))
-                    progress_bar.progress(min(0.45, frac), text=f"Fasa 1/3: {message}")
+            with JobDatabase(run_settings.db_path) as db:
+                if scrape_new:
+                    if not selected_sites or not selected_terms or not selected_locations:
+                        st.warning("Sila pilih sekurang-kurangnya 1 portal, kata kunci, dan lokasi.")
+                        status_box.update(
+                            label="Carian dibatalkan — penapis carian kosong.",
+                            state="error",
+                        )
+                        return summary
 
-                scrape_result = scrape_all_jobs(
-                    run_settings,
-                    hours_old=run_settings.hours_old,
-                    on_progress=_scrape_progress,
-                )
-                summary["scraped_raw"] = len(scrape_result.jobs)
-                summary["errors"] += scrape_result.errors
-
-                if scrape_result.disabled_sites:
-                    st.warning(
-                        f"Portal dinyahaktifkan untuk run ini (konfigurasi tidak disokong): "
-                        f"{', '.join(scrape_result.disabled_sites)}"
+                    st.write(
+                        f"Fasa 1/3: Mencari kerja di **{', '.join(selected_sites)}** "
+                        f"(umur iklan ≤ {run_settings.hours_old} jam)..."
                     )
 
-                batch_urls: set[str] = set()
-                batch_hashes: set[str] = set()
+                    def _scrape_progress(done: int, total: int, message: str) -> None:
+                        frac = 0.45 * (done / max(1, total))
+                        progress_bar.progress(min(0.45, frac), text=f"Fasa 1/3: {message}")
 
-                for job in scrape_result.jobs:
-                    if (
-                        job.normalized_url in batch_urls
-                        or job.company_title_hash in batch_hashes
-                    ):
-                        summary["duplicates"] += 1
-                        continue
-                    if db.get_existing_job(
-                        job.normalized_url, job.company_title_hash
-                    ) is not None:
-                        summary["duplicates"] += 1
+                    scrape_result = scrape_all_jobs(
+                        run_settings,
+                        hours_old=run_settings.hours_old,
+                        on_progress=_scrape_progress,
+                    )
+                    summary["scraped_raw"] = len(scrape_result.jobs)
+                    summary["errors"] += scrape_result.errors
+
+                    if scrape_result.disabled_sites:
+                        st.warning(
+                            f"Portal dinyahaktifkan untuk run ini (konfigurasi tidak disokong): "
+                            f"{', '.join(scrape_result.disabled_sites)}"
+                        )
+
+                    batch_urls: set[str] = set()
+                    batch_hashes: set[str] = set()
+
+                    for job in scrape_result.jobs:
+                        if (
+                            job.normalized_url in batch_urls
+                            or job.company_title_hash in batch_hashes
+                        ):
+                            summary["duplicates"] += 1
+                            continue
+                        if db.get_existing_job(
+                            job.normalized_url, job.company_title_hash
+                        ) is not None:
+                            summary["duplicates"] += 1
+                            batch_urls.add(job.normalized_url)
+                            batch_hashes.add(job.company_title_hash)
+                            continue
+
                         batch_urls.add(job.normalized_url)
                         batch_hashes.add(job.company_title_hash)
-                        continue
 
-                    batch_urls.add(job.normalized_url)
-                    batch_hashes.add(job.company_title_hash)
-
-                    excluded_kw = find_excluded_title_keyword(
-                        job.title, run_settings.excluded_title_keywords
-                    )
-                    non_it_reason = (
-                        None
-                        if excluded_kw is not None
-                        else find_non_it_title_reason(job.title)
-                    )
-                    if excluded_kw is not None or non_it_reason is not None:
-                        skip_reason = (
-                            f"Title exclusion keyword: {excluded_kw}"
-                            if excluded_kw is not None
-                            else str(non_it_reason)
+                        excluded_kw = find_excluded_title_keyword(
+                            job.title, run_settings.excluded_title_keywords
                         )
-                        db.insert_job(
+                        non_it_reason = (
+                            None
+                            if excluded_kw is not None
+                            else find_non_it_title_reason(job.title)
+                        )
+                        if excluded_kw is not None or non_it_reason is not None:
+                            skip_reason = (
+                                f"Title exclusion keyword: {excluded_kw}"
+                                if excluded_kw is not None
+                                else str(non_it_reason)
+                            )
+                            db.insert_job(
+                                job_url=job.job_url,
+                                normalized_url=job.normalized_url,
+                                company_title_hash=job.company_title_hash,
+                                site=job.site,
+                                title=job.title,
+                                company=job.company,
+                                location=job.location,
+                                date_posted=job.date_posted,
+                                description=job.description,
+                                status="skipped",
+                                status_reason=skip_reason,
+                            )
+                            summary["title_filtered"] += 1
+                            continue
+
+                        extracted_email = extract_application_email(
+                            job.description, job.raw_emails
+                        )
+                        inserted = db.insert_job(
                             job_url=job.job_url,
                             normalized_url=job.normalized_url,
                             company_title_hash=job.company_title_hash,
@@ -281,261 +361,244 @@ def _run_gui_pipeline(
                             location=job.location,
                             date_posted=job.date_posted,
                             description=job.description,
-                            status="skipped",
-                            status_reason=skip_reason,
+                            extracted_email=extracted_email,
+                            status="scraped",
+                            status_reason="awaiting_evaluation",
                         )
-                        summary["title_filtered"] += 1
-                        continue
+                        if inserted is None:
+                            summary["duplicates"] += 1
+                        else:
+                            summary["new_eligible"] += 1
 
-                    extracted_email = extract_application_email(
-                        job.description, job.raw_emails
+                    st.write(
+                        f"Fasa 1 siap: **{summary['scraped_raw']}** iklan dijumpai, "
+                        f"**{summary['new_eligible']}** kerja baru layak dinilai, "
+                        f"**{summary['duplicates']}** duplikasi & **{summary['title_filtered']}** ditapis tajuk."
                     )
-                    inserted = db.insert_job(
-                        job_url=job.job_url,
-                        normalized_url=job.normalized_url,
-                        company_title_hash=job.company_title_hash,
-                        site=job.site,
-                        title=job.title,
-                        company=job.company,
-                        location=job.location,
-                        date_posted=job.date_posted,
-                        description=job.description,
-                        extracted_email=extracted_email,
-                        status="scraped",
-                        status_reason="awaiting_evaluation",
+
+                pending_rows = db.get_pending_scraped_jobs()
+                total_pending = len(pending_rows)
+                if total_pending == 0:
+                    progress_bar.progress(1.0, text="Tiada kerja baru untuk dinilai.")
+                    status_box.update(
+                        label="Selesai — tiada kerja pending untuk dinilai.", state="complete"
                     )
-                    if inserted is None:
-                        summary["duplicates"] += 1
-                    else:
-                        summary["new_eligible"] += 1
+                    return summary
 
                 st.write(
-                    f"Fasa 1 siap: **{summary['scraped_raw']}** iklan dijumpai, "
-                    f"**{summary['new_eligible']}** kerja baru layak dinilai, "
-                    f"**{summary['duplicates']}** duplikasi & **{summary['title_filtered']}** ditapis tajuk."
+                    f"Fasa 2/3: Menilai **{total_pending}** kerja menggunakan Gemini (`{run_settings.gemini_model}`)..."
                 )
+                matcher: JobMatcher | None = None
+                drafter: GmailDrafter | None = None
+                li_fetcher = LinkedInDetailFetcher(proxies=run_settings.proxies)
+                shown_fallback_notice = False
+                start_frac = 0.45 if scrape_new else 0.05
+                span_frac = 0.95 - start_frac
 
-            pending_rows = db.get_pending_scraped_jobs()
-            total_pending = len(pending_rows)
-            if total_pending == 0:
-                progress_bar.progress(1.0, text="Tiada kerja baru untuk dinilai.")
-                status_box.update(
-                    label="Selesai — tiada kerja pending untuk dinilai.", state="complete"
-                )
-                return summary
-
-            st.write(
-                f"Fasa 2/3: Menilai **{total_pending}** kerja menggunakan Gemini (`{run_settings.gemini_model}`)..."
-            )
-            matcher: JobMatcher | None = None
-            drafter: GmailDrafter | None = None
-            li_fetcher = LinkedInDetailFetcher(proxies=run_settings.proxies)
-            shown_fallback_notice = False
-            start_frac = 0.45 if scrape_new else 0.05
-            span_frac = 0.95 - start_frac
-
-            for idx, row in enumerate(pending_rows, start=1):
-                job_id = int(row["id"])
-                title = str(row["title"])
-                company = str(row["company"])
-                location = str(row["location"])
-                site = str(row["site"])
-                date_posted = str(row["date_posted"])
-                job_url = str(row["job_url"])
-                description = str(row["description"])
-                extracted_email = row["extracted_email"] or extract_application_email(
-                    description
-                )
-
-                progress_bar.progress(
-                    min(0.95, start_frac + span_frac * ((idx - 1) / max(1, total_pending))),
-                    text=f"Fasa 2/3 ({idx}/{total_pending}): {title} @ {company or 'Unknown'}",
-                )
-
-                if row["score"] is None:
-                    excluded_kw = find_excluded_title_keyword(
-                        title, run_settings.excluded_title_keywords
+                for idx, row in enumerate(pending_rows, start=1):
+                    job_id = int(row["id"])
+                    title = str(row["title"])
+                    company = str(row["company"])
+                    location = str(row["location"])
+                    site = str(row["site"])
+                    date_posted = str(row["date_posted"])
+                    job_url = str(row["job_url"])
+                    description = str(row["description"])
+                    extracted_email = row["extracted_email"] or extract_application_email(
+                        description
                     )
-                    non_it_reason = (
-                        None
-                        if excluded_kw is not None
-                        else find_non_it_title_reason(title)
+
+                    progress_bar.progress(
+                        min(0.95, start_frac + span_frac * ((idx - 1) / max(1, total_pending))),
+                        text=f"Fasa 2/3 ({idx}/{total_pending}): {title} @ {company or 'Unknown'}",
                     )
-                    if excluded_kw is not None or non_it_reason is not None:
-                        skip_reason = (
-                            f"Title exclusion keyword: {excluded_kw}"
-                            if excluded_kw is not None
-                            else str(non_it_reason)
+
+                    if row["score"] is None:
+                        excluded_kw = find_excluded_title_keyword(
+                            title, run_settings.excluded_title_keywords
                         )
+                        non_it_reason = (
+                            None
+                            if excluded_kw is not None
+                            else find_non_it_title_reason(title)
+                        )
+                        if excluded_kw is not None or non_it_reason is not None:
+                            skip_reason = (
+                                f"Title exclusion keyword: {excluded_kw}"
+                                if excluded_kw is not None
+                                else str(non_it_reason)
+                            )
+                            db.update_status(
+                                job_id=job_id,
+                                status="skipped",
+                                status_reason=skip_reason,
+                            )
+                            summary["title_filtered"] += 1
+                            continue
+
+                        if summary["evaluated"] >= max_evaluations:
+                            summary["deferred_eval"] += 1
+                            continue
+
+                        if (
+                            site == "linkedin"
+                            and run_settings.linkedin_fetch_description
+                            and not description.strip()
+                            and not li_fetcher.rate_limited
+                        ):
+                            progress_bar.progress(
+                                min(
+                                    0.95,
+                                    start_frac + span_frac * ((idx - 1) / max(1, total_pending)),
+                                ),
+                                text=f"Fasa 2/3: Ambil deskripsi LinkedIn ({title})...",
+                            )
+                            fetched_desc = li_fetcher.fetch_description(job_url)
+                            if fetched_desc:
+                                description = fetched_desc
+                                extracted_email = extracted_email or extract_application_email(
+                                    description
+                                )
+                                db.update_description_and_email(
+                                    job_id=job_id,
+                                    description=description,
+                                    extracted_email=extracted_email,
+                                )
+
+                        if matcher is None:
+                            matcher = JobMatcher(run_settings, resume_text)
+                        try:
+                            evaluation = matcher.evaluate_job(
+                                title=title,
+                                company=company,
+                                location=location,
+                                site=site,
+                                date_posted=date_posted,
+                                description=description,
+                            )
+                        except DailyQuotaExhaustedError as exc:
+                            st.warning(
+                                "Kuota harian Free Tier Gemini untuk kedua-dua model telah penuh. "
+                                "Baki kerja disimpan selamat dalam status `scraped` (pending) — "
+                                f"cuba semula esok atau guna kunci Paid Tier. ({exc})"
+                            )
+                            break
+                        except Exception as exc:
+                            summary["errors"] += 1
+                            db.update_status(
+                                job_id=job_id,
+                                status="error",
+                                status_reason=f"Gemini error: {exc}",
+                            )
+                            st.warning(f"Ralat menilai '{title} @ {company}': {exc}")
+                            continue
+
+                        if matcher.fallback_notice and not shown_fallback_notice:
+                            st.info(matcher.fallback_notice)
+                            shown_fallback_notice = True
+
+                        score = int(evaluation.score)
+                        schedule_flag = (evaluation.schedule_flag or "OK").strip() or "OK"
+                        fit_summary = evaluation.fit_summary.strip()
+                        email_subject = evaluation.email_subject.strip()
+                        email_body = evaluation.email_body.strip()
+
+                        db.update_evaluation(
+                            job_id=job_id,
+                            extracted_email=extracted_email,
+                            score=score,
+                            schedule_flag=schedule_flag,
+                            fit_summary=fit_summary,
+                            email_subject=email_subject,
+                            email_body=email_body,
+                        )
+                        summary["evaluated"] += 1
+                    else:
+                        score = int(row["score"])
+                        schedule_flag = str(row["schedule_flag"] or "OK")
+                        fit_summary = str(row["fit_summary"] or "")
+                        email_subject = str(row["email_subject"] or "")
+                        email_body = str(row["email_body"] or "")
+
+                    if score < run_settings.min_score:
+                        summary["low_score"] += 1
                         db.update_status(
                             job_id=job_id,
                             status="skipped",
-                            status_reason=skip_reason,
+                            status_reason=f"Score {score} < MIN_SCORE {run_settings.min_score}",
                         )
-                        summary["title_filtered"] += 1
                         continue
 
-                    if summary["evaluated"] >= max_evaluations:
-                        summary["deferred_eval"] += 1
-                        continue
-
-                    if (
-                        site == "linkedin"
-                        and run_settings.linkedin_fetch_description
-                        and not description.strip()
-                        and not li_fetcher.rate_limited
-                    ):
-                        progress_bar.progress(
-                            min(
-                                0.95,
-                                start_frac + span_frac * ((idx - 1) / max(1, total_pending)),
-                            ),
-                            text=f"Fasa 2/3: Ambil deskripsi LinkedIn ({title})...",
-                        )
-                        fetched_desc = li_fetcher.fetch_description(job_url)
-                        if fetched_desc:
-                            description = fetched_desc
-                            extracted_email = extracted_email or extract_application_email(
-                                description
-                            )
-                            db.update_description_and_email(
+                    if extracted_email:
+                        if auto_draft and summary["drafted"] < run_settings.max_drafts:
+                            if drafter is None:
+                                drafter = GmailDrafter(
+                                    credentials_path=run_settings.credentials_path,
+                                    token_path=run_settings.token_path,
+                                    resume_path=run_settings.resume_path,
+                                )
+                            ok, detail = _create_single_draft(
+                                run_settings,
+                                db,
                                 job_id=job_id,
-                                description=description,
-                                extracted_email=extracted_email,
+                                to_email=extracted_email,
+                                subject=email_subject,
+                                body=email_body,
+                                drafter=drafter,
                             )
-
-                    if matcher is None:
-                        matcher = JobMatcher(run_settings, resume_text)
-                    try:
-                        evaluation = matcher.evaluate_job(
-                            title=title,
-                            company=company,
-                            location=location,
-                            site=site,
-                            date_posted=date_posted,
-                            description=description,
-                        )
-                    except DailyQuotaExhaustedError as exc:
-                        st.warning(
-                            "Kuota harian Free Tier Gemini untuk kedua-dua model telah penuh. "
-                            "Baki kerja disimpan selamat dalam status `scraped` (pending) — "
-                            f"cuba semula esok atau guna kunci Paid Tier. ({exc})"
-                        )
-                        break
-                    except Exception as exc:
-                        summary["errors"] += 1
-                        db.update_status(
-                            job_id=job_id,
-                            status="error",
-                            status_reason=f"Gemini error: {exc}",
-                        )
-                        st.warning(f"Ralat menilai '{title} @ {company}': {exc}")
-                        continue
-
-                    if matcher.fallback_notice and not shown_fallback_notice:
-                        st.info(matcher.fallback_notice)
-                        shown_fallback_notice = True
-
-                    score = int(evaluation.score)
-                    schedule_flag = (evaluation.schedule_flag or "OK").strip() or "OK"
-                    fit_summary = evaluation.fit_summary.strip()
-                    email_subject = evaluation.email_subject.strip()
-                    email_body = evaluation.email_body.strip()
-
-                    db.update_evaluation(
-                        job_id=job_id,
-                        extracted_email=extracted_email,
-                        score=score,
-                        schedule_flag=schedule_flag,
-                        fit_summary=fit_summary,
-                        email_subject=email_subject,
-                        email_body=email_body,
-                    )
-                    summary["evaluated"] += 1
-                else:
-                    score = int(row["score"])
-                    schedule_flag = str(row["schedule_flag"] or "OK")
-                    fit_summary = str(row["fit_summary"] or "")
-                    email_subject = str(row["email_subject"] or "")
-                    email_body = str(row["email_body"] or "")
-
-                if score < run_settings.min_score:
-                    summary["low_score"] += 1
-                    db.update_status(
-                        job_id=job_id,
-                        status="skipped",
-                        status_reason=f"Score {score} < MIN_SCORE {run_settings.min_score}",
-                    )
-                    continue
-
-                if extracted_email:
-                    if auto_draft and summary["drafted"] < run_settings.max_drafts:
-                        if drafter is None:
-                            drafter = GmailDrafter(
-                                credentials_path=run_settings.credentials_path,
-                                token_path=run_settings.token_path,
-                                resume_path=run_settings.resume_path,
+                            if ok:
+                                summary["drafted"] += 1
+                            else:
+                                summary["errors"] += 1
+                                st.warning(f"Gagal draft '{title} @ {company}': {detail}")
+                        else:
+                            summary["pending_review"] += 1
+                            db.update_status(
+                                job_id=job_id,
+                                status="scraped",
+                                status_reason="gui_pending_review",
                             )
-                        ok, detail = _create_single_draft(
+                    else:
+                        appended = _queue_manual_apply(
                             run_settings,
                             db,
                             job_id=job_id,
-                            to_email=extracted_email,
-                            subject=email_subject,
-                            body=email_body,
-                            drafter=drafter,
+                            row_data={
+                                "title": title,
+                                "company": company,
+                                "location": location,
+                                "site": site,
+                                "date_posted": date_posted,
+                                "score": score,
+                                "schedule_flag": schedule_flag,
+                                "fit_summary": fit_summary,
+                                "job_url": job_url,
+                                "email_subject": email_subject,
+                            },
                         )
-                        if ok:
-                            summary["drafted"] += 1
-                        else:
-                            summary["errors"] += 1
-                            st.warning(f"Gagal draft '{title} @ {company}': {detail}")
-                    else:
-                        summary["pending_review"] += 1
-                        db.update_status(
-                            job_id=job_id,
-                            status="scraped",
-                            status_reason="gui_pending_review",
-                        )
-                else:
-                    appended = _queue_manual_apply(
-                        run_settings,
-                        db,
-                        job_id=job_id,
-                        row_data={
-                            "title": title,
-                            "company": company,
-                            "location": location,
-                            "site": site,
-                            "date_posted": date_posted,
-                            "score": score,
-                            "schedule_flag": schedule_flag,
-                            "fit_summary": fit_summary,
-                            "job_url": job_url,
-                            "email_subject": email_subject,
-                        },
-                    )
-                    if appended:
-                        summary["manual_apply"] += 1
+                        if appended:
+                            summary["manual_apply"] += 1
 
-        progress_bar.progress(1.0, text="Selesai!")
-        deferred_note = (
-            f" **{summary['deferred_eval']}** kerja ditangguh untuk pusingan seterusnya."
-            if summary["deferred_eval"]
-            else ""
-        )
-        st.write(
-            f"Fasa 3/3 siap: **{summary['drafted']}** Gmail Draft dicipta, "
-            f"**{summary['pending_review']}** sedia untuk Review/Edit, "
-            f"**{summary['manual_apply']}** masuk Manual Apply, "
-            f"**{summary['low_score']}** skor rendah, "
-            f"**{summary['title_filtered']}** ditapis tajuk.{deferred_note}"
-        )
-        status_box.update(
-            label="Proses selesai! Semak keputusan dalam tab di bawah.",
-            state="complete",
-            expanded=False,
-        )
+            progress_bar.progress(1.0, text="Selesai!")
+            deferred_note = (
+                f" **{summary['deferred_eval']}** kerja ditangguh untuk pusingan seterusnya."
+                if summary["deferred_eval"]
+                else ""
+            )
+            st.write(
+                f"Fasa 3/3 siap: **{summary['drafted']}** Gmail Draft dicipta, "
+                f"**{summary['pending_review']}** sedia untuk Review/Edit, "
+                f"**{summary['manual_apply']}** masuk Manual Apply, "
+                f"**{summary['low_score']}** skor rendah, "
+                f"**{summary['title_filtered']}** ditapis tajuk.{deferred_note}"
+            )
+            status_box.update(
+                label="Proses selesai! Semak keputusan dalam tab di bawah.",
+                state="complete",
+                expanded=False,
+            )
+        finally:
+            root_logger.removeHandler(live_handler)
 
     return summary
 
@@ -679,6 +742,17 @@ def _render_sidebar(settings: Settings) -> None:
                 st.success(f"Resume dikemas kini kepada `{safe_name}`!")
                 st.rerun()
 
+        st.divider()
+        if st.button(
+            "Matikan App (Stop Server)",
+            type="secondary",
+            width="stretch",
+            help="Guna butang ini untuk matikan pelayan latar belakang jika dibuka guna pelancar senyap (.vbs).",
+        ):
+            logger.info("[OK] Server shutdown requested via GUI button.")
+            st.success("Pelayan sedang dimatikan... Anda boleh tutup tab browser ini.")
+            threading.Timer(0.6, os._exit, args=(0,)).start()
+
 
 def _schedule_badge(flag: str) -> str:
     cleaned = (flag or "OK").strip()
@@ -687,13 +761,30 @@ def _schedule_badge(flag: str) -> str:
     return f"🟠 {cleaned}"
 
 
-def _render_pending_tab(settings: Settings, pending_review_rows: list[Any]) -> None:
+def _render_pending_tab(
+    settings: Settings,
+    pending_review_rows: list[Any],
+    *,
+    manual_count: int = 0,
+    unevaluated_count: int = 0,
+) -> None:
     st.subheader("Review & Edit Email Sebelum Masuk Gmail Drafts")
     if not pending_review_rows:
-        st.info(
-            "Tiada kerja pending untuk disemak buat masa ini. "
-            "Klik **Mula Cari & Padankan Kerja** di atas untuk mula."
-        )
+        if manual_count > 0:
+            st.success(
+                f"Tiada iklan beremail HR menunggu review — tetapi ada **{manual_count}** kerja "
+                f"yang lulus skor dalam tab **Manual Apply ({manual_count})** di sebelah kanan!"
+            )
+        if unevaluated_count > 0:
+            st.info(
+                f"Masih ada **{unevaluated_count}** kerja belum dinilai. "
+                "Klik butang **Nilai Semula Kerja Pending** di atas untuk sambung."
+            )
+        if manual_count == 0 and unevaluated_count == 0:
+            st.info(
+                "Tiada kerja pending untuk disemak buat masa ini. "
+                "Klik **Mula Cari & Padankan Kerja** di atas untuk mula."
+            )
         return
 
     st.caption(
@@ -1055,6 +1146,64 @@ def _render_history_tab(settings: Settings, all_rows: list[Any]) -> None:
             st.warning(f"Fail resume tidak dijumpai: {settings.resume_path}")
 
 
+def _render_logs_tab(settings: Settings) -> None:
+    st.subheader("Log Aktiviti & Amaran (app.log)")
+    log_path = settings.log_path
+
+    filter_mode = st.radio(
+        "Paparan log:",
+        options=["Semua log", "Amaran & Ralat (WARN/ERROR) sahaja"],
+        index=0,
+        horizontal=True,
+    )
+
+    c1, c2, c3 = st.columns([1.2, 1.5, 1.3])
+    with c1:
+        if st.button("Muat Semula Log", width="stretch"):
+            st.rerun()
+    with c2:
+        if log_path.is_file() and log_path.stat().st_size > 0:
+            st.download_button(
+                label="Muat Turun app.log",
+                data=log_path.read_bytes(),
+                file_name=log_path.name,
+                mime="text/plain",
+                width="stretch",
+            )
+    with c3:
+        if log_path.is_file() and st.button("Kosongkan Log", width="stretch"):
+            try:
+                log_path.write_text("", encoding="utf-8")
+                st.toast("Log dikosongkan.")
+                st.rerun()
+            except OSError as exc:
+                st.error(f"Gagal mengosongkan log: {exc}")
+
+    if not log_path.is_file():
+        st.info("Belum ada fail log (`app.log`) dicipta lagi.")
+        return
+
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        st.error(f"Gagal membaca log: {exc}")
+        return
+
+    if filter_mode != "Semua log":
+        lines = [
+            line
+            for line in lines
+            if any(marker in line.upper() for marker in ("| WARN", "| ERROR", "[WARN]", "[ERROR]", "ERROR:"))
+        ]
+
+    tail_lines = lines[-200:]
+    if not tail_lines:
+        st.info("Tiada entri log sepadan dengan penapis semasa.")
+    else:
+        st.caption(f"Menunjukkan {len(tail_lines)} baris terakhir daripada `{log_path.name}`.")
+        st.code("\n".join(tail_lines), language="text")
+
+
 def main() -> None:
     st.set_page_config(
         page_title="IT Executive Job Drafter",
@@ -1063,6 +1212,7 @@ def main() -> None:
     )
 
     settings = load_settings(override=True)
+    _configure_app_logging(settings.log_path)
     _render_sidebar(settings)
 
     st.title("💼 IT Executive Job Drafter")
@@ -1197,23 +1347,31 @@ def main() -> None:
 
     st.divider()
 
-    tab_review, tab_manual, tab_drafted, tab_history = st.tabs(
+    tab_review, tab_manual, tab_drafted, tab_history, tab_logs = st.tabs(
         [
             f"Review & Buat Gmail Draft ({len(pending_review_rows)})",
             f"Manual Apply ({len(manual_rows)})",
             f"Gmail Drafts Siap ({len(drafted_rows)})",
             f"Sejarah & Semua Kerja ({len(all_rows)})",
+            "Log Aktiviti",
         ]
     )
 
     with tab_review:
-        _render_pending_tab(settings, pending_review_rows)
+        _render_pending_tab(
+            settings,
+            pending_review_rows,
+            manual_count=len(manual_rows),
+            unevaluated_count=len(unevaluated_rows),
+        )
     with tab_manual:
         _render_manual_tab(settings, manual_rows)
     with tab_drafted:
         _render_drafted_tab(drafted_rows)
     with tab_history:
         _render_history_tab(settings, all_rows)
+    with tab_logs:
+        _render_logs_tab(settings)
 
 
 if __name__ == "__main__":

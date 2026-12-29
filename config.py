@@ -197,6 +197,7 @@ class Settings:
     token_path: Path
     manual_apply_csv: Path
     dry_run_preview_md: Path
+    log_path: Path
 
     sites: list[str] = field(default_factory=lambda: list(DEFAULT_SITES))
     search_terms: list[str] = field(default_factory=lambda: list(DEFAULT_SEARCH_TERMS))
@@ -266,6 +267,7 @@ def load_settings(
         token_path=_resolve_path("GMAIL_TOKEN_FILE", "token.json"),
         manual_apply_csv=_resolve_path("MANUAL_APPLY_CSV", "manual_apply.csv"),
         dry_run_preview_md=_resolve_path("DRY_RUN_PREVIEW_FILE", "dry_run_preview.md"),
+        log_path=_resolve_path("LOG_FILE", "app.log"),
         sites=_env_list("JOB_SITES", DEFAULT_SITES),
         search_terms=_env_list("SEARCH_TERMS", DEFAULT_SEARCH_TERMS),
         locations=_env_locations("LOCATIONS", DEFAULT_LOCATIONS),
