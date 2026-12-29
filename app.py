@@ -30,7 +30,11 @@ from db import JobDatabase
 from drafter import GmailDrafter
 from main import _load_existing_manual_apply_keys, append_manual_apply_row
 from matcher import JobMatcher, extract_application_email, parse_resume_pdf
-from scraper import find_excluded_title_keyword, scrape_all_jobs
+from scraper import (
+    find_excluded_title_keyword,
+    find_non_it_title_reason,
+    scrape_all_jobs,
+)
 
 logger = logging.getLogger("job_drafter.gui")
 
@@ -49,6 +53,17 @@ def _parse_text_list(raw: str) -> list[str]:
     items: list[str] = []
     for chunk in raw.replace("\r", "\n").split("\n"):
         for part in chunk.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items
+
+
+def _parse_locations_list(raw: str) -> list[str]:
+    """Parse locations on newlines or semicolons only (preserve commas in `City, Malaysia`)."""
+    items: list[str] = []
+    for chunk in raw.replace("\r", "\n").split("\n"):
+        for part in chunk.split(";"):
             cleaned = part.strip()
             if cleaned and cleaned not in items:
                 items.append(cleaned)
@@ -148,6 +163,7 @@ def _run_gui_pipeline(
     selected_sites: list[str],
     selected_terms: list[str],
     selected_locations: list[str],
+    max_evaluations: int = 25,
 ) -> dict[str, int]:
     """Run scrape + dedup + Gemini matching + routing with live Streamlit progress."""
     summary = {
@@ -156,6 +172,7 @@ def _run_gui_pipeline(
         "duplicates": 0,
         "title_filtered": 0,
         "evaluated": 0,
+        "deferred_eval": 0,
         "low_score": 0,
         "pending_review": 0,
         "drafted": 0,
@@ -237,7 +254,17 @@ def _run_gui_pipeline(
                     excluded_kw = find_excluded_title_keyword(
                         job.title, run_settings.excluded_title_keywords
                     )
-                    if excluded_kw is not None:
+                    non_it_reason = (
+                        None
+                        if excluded_kw is not None
+                        else find_non_it_title_reason(job.title)
+                    )
+                    if excluded_kw is not None or non_it_reason is not None:
+                        skip_reason = (
+                            f"Title exclusion keyword: {excluded_kw}"
+                            if excluded_kw is not None
+                            else str(non_it_reason)
+                        )
                         db.insert_job(
                             job_url=job.job_url,
                             normalized_url=job.normalized_url,
@@ -249,7 +276,7 @@ def _run_gui_pipeline(
                             date_posted=job.date_posted,
                             description=job.description,
                             status="skipped",
-                            status_reason=f"Title exclusion keyword: {excluded_kw}",
+                            status_reason=skip_reason,
                         )
                         summary["title_filtered"] += 1
                         continue
@@ -318,6 +345,32 @@ def _run_gui_pipeline(
                 )
 
                 if row["score"] is None:
+                    excluded_kw = find_excluded_title_keyword(
+                        title, run_settings.excluded_title_keywords
+                    )
+                    non_it_reason = (
+                        None
+                        if excluded_kw is not None
+                        else find_non_it_title_reason(title)
+                    )
+                    if excluded_kw is not None or non_it_reason is not None:
+                        skip_reason = (
+                            f"Title exclusion keyword: {excluded_kw}"
+                            if excluded_kw is not None
+                            else str(non_it_reason)
+                        )
+                        db.update_status(
+                            job_id=job_id,
+                            status="skipped",
+                            status_reason=skip_reason,
+                        )
+                        summary["title_filtered"] += 1
+                        continue
+
+                    if summary["evaluated"] >= max_evaluations:
+                        summary["deferred_eval"] += 1
+                        continue
+
                     if matcher is None:
                         matcher = JobMatcher(run_settings, resume_text)
                     try:
@@ -422,11 +475,17 @@ def _run_gui_pipeline(
                         summary["manual_apply"] += 1
 
         progress_bar.progress(1.0, text="Selesai!")
+        deferred_note = (
+            f" **{summary['deferred_eval']}** kerja ditangguh untuk pusingan seterusnya."
+            if summary["deferred_eval"]
+            else ""
+        )
         st.write(
             f"Fasa 3/3 siap: **{summary['drafted']}** Gmail Draft dicipta, "
             f"**{summary['pending_review']}** sedia untuk Review/Edit, "
             f"**{summary['manual_apply']}** masuk Manual Apply, "
-            f"**{summary['low_score']}** skor rendah."
+            f"**{summary['low_score']}** skor rendah, "
+            f"**{summary['title_filtered']}** ditapis tajuk.{deferred_note}"
         )
         status_box.update(
             label="Proses selesai! Semak keputusan dalam tab di bawah.",
@@ -522,9 +581,10 @@ def _render_sidebar(settings: Settings) -> None:
                 height=120,
             )
             locations_input = st.text_area(
-                "Lokasi (satu baris satu / koma)",
+                "Lokasi (satu baris satu)",
                 value="\n".join(settings.locations),
                 height=100,
+                help="Letak satu lokasi setiap baris supaya koma dalam 'Selangor, Malaysia' kekal utuh.",
             )
 
             submitted = st.form_submit_button(
@@ -534,7 +594,7 @@ def _render_sidebar(settings: Settings) -> None:
             )
             if submitted:
                 cleaned_terms = _parse_text_list(search_terms_input)
-                cleaned_locations = _parse_text_list(locations_input)
+                cleaned_locations = _parse_locations_list(locations_input)
                 updates = {
                     "GEMINI_API_KEY": api_key_input.strip(),
                     "GEMINI_MODEL": model_input,
@@ -545,7 +605,7 @@ def _render_sidebar(settings: Settings) -> None:
                     "RESULTS_PER_QUERY": str(int(results_input)),
                     "JOB_SITES": ",".join(sites_input or ALL_JOB_SITES),
                     "SEARCH_TERMS": ",".join(cleaned_terms or settings.search_terms),
-                    "LOCATIONS": ",".join(cleaned_locations or settings.locations),
+                    "LOCATIONS": "; ".join(cleaned_locations or settings.locations),
                 }
                 save_env_updates(updates)
                 st.success("Tetapan berjaya disimpan ke .env!")
@@ -1024,6 +1084,20 @@ def main() -> None:
                 default=settings.locations,
                 key="quick_locations",
             )
+        max_evaluations = int(
+            st.number_input(
+                "Had Penilaian AI setiap Run (Max AI Evaluations)",
+                min_value=5,
+                max_value=150,
+                value=25,
+                step=5,
+                help="Elak kuota free tier sesak. Kerja selebihnya disimpan sebagai pending untuk klik seterusnya.",
+            )
+        )
+        st.caption(
+            "Tip: Kalau terminal memaparkan ralat LinkedIn `429`, buang tanda `linkedin` "
+            "buat sementara waktu atau kurangkan kata kunci supaya carian lebih lancar."
+        )
 
     btn_col1, btn_col2 = st.columns([2.2, 1.8])
     with btn_col1:
@@ -1062,6 +1136,7 @@ def main() -> None:
                 selected_sites=quick_sites,
                 selected_terms=quick_terms,
                 selected_locations=quick_locations,
+                max_evaluations=max_evaluations,
             )
             st.toast(
                 f"Siap! Draft: {summary['drafted']} | Review: {summary['pending_review']} | Manual: {summary['manual_apply']}"

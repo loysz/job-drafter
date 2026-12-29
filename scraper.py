@@ -55,6 +55,60 @@ def _compile_exclusion_pattern(excluded_keywords: list[str]) -> re.Pattern[str] 
     return re.compile(rf"(?<![a-zA-Z])(?:{alternatives})(?![a-zA-Z])", re.IGNORECASE)
 
 
+_IT_ACRONYM_RE = re.compile(
+    r"(?<![a-zA-Z])(?:it|ict|mis|erp|sap|soc|noc|lan|wan|vpn|vm|pc|os|ai|ml|bi|iot|aws|gcp|sql|php|dns|ssl|l1|l2|l3)(?![a-zA-Z])",
+    re.IGNORECASE,
+)
+
+_IT_SUBSTRING_KEYWORDS = (
+    "tech",
+    "system",
+    "network",
+    "support",
+    "helpdesk",
+    "help desk",
+    "service desk",
+    "deskside",
+    "desktop",
+    "server",
+    "cloud",
+    "infra",
+    "cyber",
+    "security",
+    "admin",
+    "software",
+    "hardware",
+    "computer",
+    "data center",
+    "datacenter",
+    "application",
+    "web",
+    "database",
+    "devops",
+    "programmer",
+    "developer",
+    "digital",
+    "automation",
+    "endpoint",
+    "computing",
+    "maklumat",
+    "teknologi",
+)
+
+
+def find_non_it_title_reason(title: str) -> str | None:
+    """Return a skip reason if `title` has no IT/tech indicator, else None."""
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return "Empty title filtered locally"
+    if _IT_ACRONYM_RE.search(cleaned):
+        return None
+    lowered = cleaned.lower()
+    if any(kw in lowered for kw in _IT_SUBSTRING_KEYWORDS):
+        return None
+    return "Non-IT title filtered locally"
+
+
 def find_excluded_title_keyword(
     title: str, excluded_keywords: list[str]
 ) -> str | None:

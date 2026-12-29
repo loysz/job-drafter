@@ -24,7 +24,11 @@ from db import (
 )
 from drafter import GmailDrafter
 from matcher import JobMatcher, extract_application_email, parse_resume_pdf
-from scraper import find_excluded_title_keyword, scrape_all_jobs
+from scraper import (
+    find_excluded_title_keyword,
+    find_non_it_title_reason,
+    scrape_all_jobs,
+)
 
 logger = logging.getLogger("job_drafter")
 
@@ -420,7 +424,15 @@ def run_pipeline(
             excluded_kw = find_excluded_title_keyword(
                 job.title, settings.excluded_title_keywords
             )
-            if excluded_kw is not None:
+            non_it_reason = (
+                None if excluded_kw is not None else find_non_it_title_reason(job.title)
+            )
+            if excluded_kw is not None or non_it_reason is not None:
+                skip_reason = (
+                    f"Title exclusion keyword: {excluded_kw}"
+                    if excluded_kw is not None
+                    else str(non_it_reason)
+                )
                 db.insert_job(
                     job_url=job.job_url,
                     normalized_url=job.normalized_url,
@@ -432,12 +444,12 @@ def run_pipeline(
                     date_posted=job.date_posted,
                     description=job.description,
                     status="skipped",
-                    status_reason=f"Title exclusion keyword: {excluded_kw}",
+                    status_reason=skip_reason,
                 )
                 stats.skipped_title_filter += 1
                 logger.info(
-                    "[SKIP] Title excluded (%s): %s @ %s",
-                    excluded_kw,
+                    "[SKIP] %s: %s @ %s",
+                    skip_reason,
                     job.title,
                     job.company or "Unknown",
                 )
@@ -488,6 +500,34 @@ def run_pipeline(
             )
 
             if row["score"] is None:
+                excluded_kw = find_excluded_title_keyword(
+                    title, settings.excluded_title_keywords
+                )
+                non_it_reason = (
+                    None
+                    if excluded_kw is not None
+                    else find_non_it_title_reason(title)
+                )
+                if excluded_kw is not None or non_it_reason is not None:
+                    skip_reason = (
+                        f"Title exclusion keyword: {excluded_kw}"
+                        if excluded_kw is not None
+                        else str(non_it_reason)
+                    )
+                    db.update_status(
+                        job_id=job_id,
+                        status="skipped",
+                        status_reason=skip_reason,
+                    )
+                    stats.skipped_title_filter += 1
+                    logger.info(
+                        "[SKIP] %s: %s @ %s",
+                        skip_reason,
+                        title,
+                        company or "Unknown",
+                    )
+                    continue
+
                 if matcher is None:
                     matcher = JobMatcher(settings, resume_text)
                 logger.info(

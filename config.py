@@ -49,6 +49,7 @@ DEFAULT_LOCATIONS = [
 
 DEFAULT_EXCLUDED_TITLE_KEYWORDS = [
     "Senior",
+    "Sr",
     "Lead",
     "Manager",
     "Head",
@@ -100,6 +101,51 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     return items if items else list(default)
 
 
+def _env_locations(name: str, default: list[str]) -> list[str]:
+    """Parse LOCATIONS safely without breaking values like `Selangor, Malaysia`."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return list(default)
+
+    if ";" in raw:
+        items = [item.strip() for item in raw.split(";") if item.strip()]
+        return items if items else list(default)
+
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        return list(default)
+
+    # Re-pair `<City>, Malaysia` when commas were used as the outer delimiter.
+    merged: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        current = tokens[idx]
+        if (
+            idx + 1 < len(tokens)
+            and tokens[idx + 1].lower() == "malaysia"
+            and current.lower() != "malaysia"
+        ):
+            merged.append(f"{current}, Malaysia")
+            idx += 2
+            continue
+        merged.append(current)
+        idx += 1
+
+    # Self-heal legacy UI comma-split artifact where `Selangor, Malaysia` became bare `Malaysia`.
+    has_other_city = any(item.lower() != "malaysia" for item in merged)
+    healed: list[str] = []
+    for item in merged:
+        candidate = (
+            "Selangor, Malaysia"
+            if item.lower() == "malaysia" and has_other_city
+            else item
+        )
+        if candidate not in healed:
+            healed.append(candidate)
+
+    return healed if healed else list(default)
+
+
 def _resolve_path(env_name: str, default_relative: str) -> Path:
     raw = os.getenv(env_name)
     target = Path(raw.strip()) if raw and raw.strip() else Path(default_relative)
@@ -127,6 +173,7 @@ class Settings:
 
     gemini_delay_seconds: float
     gemini_max_retries: int
+    gemini_timeout_seconds: float
 
     resume_path: Path
     db_path: Path
@@ -195,6 +242,7 @@ def load_settings(
         scrape_delay_seconds=_env_float("SCRAPE_DELAY_SECONDS", 2.5),
         gemini_delay_seconds=_env_float("GEMINI_DELAY_SECONDS", 1.0),
         gemini_max_retries=_env_int("GEMINI_MAX_RETRIES", 4),
+        gemini_timeout_seconds=_env_float("GEMINI_TIMEOUT_SECONDS", 60.0),
         resume_path=_resolve_resume_path(),
         db_path=_resolve_path("DB_FILE", "jobs.db"),
         credentials_path=_resolve_path("GMAIL_CREDENTIALS_FILE", "credentials.json"),
@@ -203,7 +251,7 @@ def load_settings(
         dry_run_preview_md=_resolve_path("DRY_RUN_PREVIEW_FILE", "dry_run_preview.md"),
         sites=_env_list("JOB_SITES", DEFAULT_SITES),
         search_terms=_env_list("SEARCH_TERMS", DEFAULT_SEARCH_TERMS),
-        locations=_env_list("LOCATIONS", DEFAULT_LOCATIONS),
+        locations=_env_locations("LOCATIONS", DEFAULT_LOCATIONS),
         excluded_title_keywords=_env_list(
             "EXCLUDED_TITLE_KEYWORDS", DEFAULT_EXCLUDED_TITLE_KEYWORDS
         ),

@@ -320,7 +320,17 @@ def _is_retryable_api_error(exc: Exception) -> bool:
         return code == 429 or (isinstance(code, int) and code >= 500)
     if isinstance(exc, (ValidationError, TimeoutError, ConnectionError, OSError)):
         return True
-    return False
+    exc_text = f"{type(exc).__name__} {exc}".lower()
+    transient_markers = (
+        "timeout",
+        "timed out",
+        "connect",
+        "network",
+        "remotely closed",
+        "reset",
+        "temporarily",
+    )
+    return any(marker in exc_text for marker in transient_markers)
 
 
 class JobMatcher:
@@ -336,8 +346,12 @@ class JobMatcher:
         self.sender_name = settings.sender_name
         self.delay_seconds = settings.gemini_delay_seconds
         self.max_retries = max(1, settings.gemini_max_retries)
+        self.timeout_seconds = max(15.0, float(settings.gemini_timeout_seconds))
         self.resume_text = resume_text
-        self._client = genai.Client(api_key=settings.gemini_api_key)
+        self._client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options={"timeout": int(self.timeout_seconds * 1000)},
+        )
         self._last_call_ts = 0.0
 
     def _pace_requests(self) -> None:
@@ -380,6 +394,8 @@ class JobMatcher:
                     system_instruction=_SYSTEM_INSTRUCTION,
                     input=prompt,
                     store=False,
+                    timeout=self.timeout_seconds,
+                    generation_config={"thinking_level": "low"},
                     response_format={
                         "type": "text",
                         "mime_type": "application/json",
