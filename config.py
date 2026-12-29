@@ -30,7 +30,8 @@ FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 DEFAULT_RESUME_FILENAME = "resume.pdf"
 
-DEFAULT_SITES = ["indeed", "linkedin", "glassdoor"]
+# Glassdoor does not support Country.MALAYSIA in python-jobspy 1.5.0.
+DEFAULT_SITES = ["indeed", "linkedin"]
 
 DEFAULT_SEARCH_TERMS = [
     "IT Executive",

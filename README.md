@@ -123,12 +123,13 @@ Inside the dashboard *(note: UI labels mix simple English and Malay for Malaysia
 - **Two Modes**:
   1. **Review First** — Finds and scores jobs, then lets you edit the recipient, subject, and email body before clicking **Create Gmail Draft**.
   2. **1-Click Auto-Draft** — Finds, scores, and saves high-scoring matches straight into **Gmail Drafts** (still never sends emails).
-- **Five Tabs**:
+- **Six Tabs**:
   1. **Review & Create Gmail Draft** — High-scoring jobs with HR emails ready to check and save as drafts.
   2. **Manual Apply** — Jobs without an HR email, with portal links, a copyable cover note, CSV download, and a box to paste an HR email manually if you find one.
-  3. **Gmail Drafts Siap** — Drafts already created, with a button to open Gmail Drafts.
-  4. **History & All Jobs** — Search every job checked so far, retry errors, and preview the text extracted from your resume.
-  5. **Log Aktiviti** — View, filter (`WARN`/`ERROR`), download, or clear `app.log` directly in your browser.
+  3. **JobStreet / MYFutureJobs** — 1-click links to Malaysia job portals (**JobStreet MY**, **MYFutureJobs**, **Hiredly**, **Ricebowl**) plus a **Paste JD** form to score any job description and draft an email/cover note instantly.
+  4. **Gmail Drafts Siap** — Drafts already created, with a button to open Gmail Drafts.
+  5. **History & All Jobs** — Search every job checked so far, retry errors, and preview the text extracted from your resume.
+  6. **Log Aktiviti** — View, filter (`WARN`/`ERROR`), download, or clear `app.log` directly in your browser.
 
 ### Option 2: Command Line (`main.py`)
 
@@ -163,7 +164,7 @@ python main.py --max-drafts 10
 | `HOURS_OLD` | `72` | Only check jobs posted within this many hours |
 | `RESULTS_PER_QUERY` | `15` | Max listings fetched per site, title, and location search |
 | `COUNTRY_INDEED` | `Malaysia` | Country filter used for Indeed |
-| `JOB_SITES` | `indeed,linkedin,glassdoor` | Job websites to search (comma-separated) |
+| `JOB_SITES` | `indeed,linkedin` | Job websites to search (`seek` = JobStreet MY, `google` = Google Jobs may need a proxy) |
 | `SEARCH_TERMS` | IT Executive & support roles | Job titles to search (comma-separated) |
 | `LOCATIONS` | Selangor, KL, Cyberjaya, Shah Alam | Locations to search (comma-separated) |
 | `EXCLUDED_TITLE_KEYWORDS` | Senior, Lead, Manager, Head, Director, Principal, Architect, Intern, Internship | Title words to skip automatically |

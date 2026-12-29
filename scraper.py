@@ -374,6 +374,13 @@ def scrape_all_jobs(
                     "description_format": "markdown",
                     "verbose": 0,
                 }
+                if site_key == "google":
+                    days_old = max(1, (effective_hours_old + 23) // 24)
+                    candidate_kwargs["google_search_term"] = (
+                        f"{search_term} jobs near {location} since {days_old} days ago"
+                    )
+                if site_key == "seek":
+                    candidate_kwargs["fetch_description"] = True
                 if settings.proxies:
                     candidate_kwargs["proxies"] = settings.proxies
                 call_kwargs = {

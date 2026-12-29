@@ -29,7 +29,7 @@ from config import (
     load_settings,
     save_env_updates,
 )
-from db import JobDatabase
+from db import JobDatabase, compute_company_title_hash, normalize_job_url
 from drafter import GmailDrafter
 from main import _load_existing_manual_apply_keys, append_manual_apply_row
 from matcher import (
@@ -52,7 +52,12 @@ DEFAULT_MODEL_OPTIONS = [
     "gemini-3.5-flash-lite",
     "gemini-4-neon",
 ]
-ALL_JOB_SITES = ["indeed", "linkedin", "glassdoor"]
+ALL_JOB_SITES = ["indeed", "linkedin", "seek", "google", "glassdoor"]
+_SITE_HELP_TEXT = (
+    "indeed & linkedin paling stabil untuk Malaysia; "
+    "seek = JobStreet MY, google = Google Jobs (mungkin perlu proxy); "
+    "glassdoor tidak sokong Malaysia."
+)
 MODE_REVIEW = "Review & Pilih Dulu (Preview & Edit sebelum masuk Gmail Drafts)"
 MODE_AUTODRAFT = "1-Klik Auto-Draft Terus (Terus buat Gmail Drafts — tak pernah auto-hantar)"
 
@@ -681,7 +686,8 @@ def _render_sidebar(settings: Settings) -> None:
             sites_input = st.multiselect(
                 "Portal Kerja",
                 options=ALL_JOB_SITES,
-                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ALL_JOB_SITES,
+                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ["indeed", "linkedin"],
+                help=_SITE_HELP_TEXT,
             )
             search_terms_input = st.text_area(
                 "Kata Kunci Jawatan (satu baris satu / koma)",
@@ -717,7 +723,7 @@ def _render_sidebar(settings: Settings) -> None:
                     "MAX_DRAFTS": str(int(max_drafts_input)),
                     "HOURS_OLD": str(int(hours_old_input)),
                     "RESULTS_PER_QUERY": str(int(results_input)),
-                    "JOB_SITES": ",".join(sites_input or ALL_JOB_SITES),
+                    "JOB_SITES": ",".join(sites_input or ["indeed", "linkedin"]),
                     "SEARCH_TERMS": ",".join(cleaned_terms or settings.search_terms),
                     "LOCATIONS": "; ".join(cleaned_locations or settings.locations),
                     "PROXIES": proxies_input.strip(),
@@ -1030,6 +1036,271 @@ def _render_manual_tab(settings: Settings, manual_rows: list[Any]) -> None:
                         st.error(detail)
 
 
+def _render_manual_jd_tab(settings: Settings) -> None:
+    st.subheader("JobStreet / MYFutureJobs & Portal Malaysia Lain")
+    st.caption(
+        "Portal Malaysia seperti **JobStreet**, **MYFutureJobs**, **Hiredly**, dan **Ricebowl** "
+        "menyekat skrip automatik tanpa proxy/log masuk. Buka pautan pantas di bawah, kemudian "
+        "**copy & paste** teks iklan ke kotak penilaian untuk Gemini bagi skor, semak jadual, "
+        "dan siapkan draf email / cover note."
+    )
+
+    st.markdown("**Pautan Pantas Carian IT Executive (Selangor / KL):**")
+    l1, l2, l3, l4 = st.columns(4)
+    l1.link_button(
+        "JobStreet MY",
+        "https://my.jobstreet.com/it-executive-jobs/in-Selangor?daterange=3",
+        width="stretch",
+    )
+    l2.link_button(
+        "MYFutureJobs",
+        "https://candidates.myfuturejobs.gov.my/search-jobs?what=IT%20Executive&where=Selangor",
+        width="stretch",
+    )
+    l3.link_button(
+        "Hiredly",
+        "https://my.hiredly.com/jobs?search=IT%20Executive",
+        width="stretch",
+    )
+    l4.link_button(
+        "Ricebowl",
+        "https://www.ricebowl.my/jobsearch/it-executive-jobs-in-selangor",
+        width="stretch",
+    )
+
+    st.divider()
+    st.markdown("### Tampal & Nilai Iklan Kerja (Paste JD)")
+
+    with st.form("manual_jd_form"):
+        c_left, c_right = st.columns(2)
+        with c_left:
+            title_in = st.text_input(
+                "Tajuk Jawatan *",
+                placeholder="Contoh: IT Executive / IT Support Officer",
+            )
+            company_in = st.text_input(
+                "Nama Syarikat",
+                placeholder="Contoh: ABC Holdings Sdn Bhd",
+            )
+            location_in = st.text_input(
+                "Lokasi",
+                value="Selangor, Malaysia",
+            )
+        with c_right:
+            source_in = st.selectbox(
+                "Sumber Portal",
+                options=["jobstreet", "myfuturejobs", "hiredly", "ricebowl", "maukerja", "lain-lain"],
+            )
+            url_in = st.text_input(
+                "Link Iklan Kerja (Pilihan)",
+                placeholder="https://my.jobstreet.com/job/...",
+            )
+            hr_email_in = st.text_input(
+                "Email HR (Pilihan — auto-kesan dari teks jika kosong)",
+                placeholder="hr@company.com.my",
+            )
+
+        desc_in = st.text_area(
+            "Deskripsi Penuh Kerja (Copy & Paste dari portal) *",
+            height=220,
+            placeholder="Tampal semua maklumat jawatan, syarat kelayakan, waktu bekerja & cara mohon di sini...",
+        )
+
+        eval_submitted = st.form_submit_button(
+            "Nilai Dengan Gemini & Jana Draf",
+            type="primary",
+            width="stretch",
+        )
+
+    if eval_submitted:
+        if not settings.gemini_api_key:
+            st.error("Sila masukkan GEMINI_API_KEY di panel kiri dahulu.")
+        elif not settings.resume_path.is_file():
+            st.error(f"Fail resume PDF tidak dijumpai: `{settings.resume_path}`")
+        elif not title_in.strip() or not desc_in.strip():
+            st.error("Sila isi sekurang-kurangnya **Tajuk Jawatan** dan **Deskripsi Penuh Kerja**.")
+        else:
+            title_val = title_in.strip()
+            company_val = company_in.strip()
+            location_val = location_in.strip() or "Selangor, Malaysia"
+            url_val = url_in.strip()
+            desc_val = desc_in.strip()
+            extracted_email = hr_email_in.strip() or extract_application_email(desc_val)
+
+            ct_hash = compute_company_title_hash(company_val, title_val)
+            norm_url = normalize_job_url(url_val, fallback_hash=ct_hash)
+            final_url = url_val or norm_url
+
+            with st.spinner("Sedang menilai iklan kerja dengan Gemini..."):
+                try:
+                    resume_text = parse_resume_pdf(settings.resume_path)
+                    matcher = JobMatcher(settings, resume_text)
+                    evaluation = matcher.evaluate_job(
+                        title=title_val,
+                        company=company_val,
+                        location=location_val,
+                        site=source_in,
+                        date_posted="manual",
+                        description=desc_val,
+                    )
+                except DailyQuotaExhaustedError as exc:
+                    st.warning(
+                        f"Kuota harian Free Tier Gemini untuk kedua-dua model telah penuh. ({exc})"
+                    )
+                    return
+                except Exception as exc:
+                    st.error(f"Gagal menilai iklan kerja: {exc}")
+                    return
+
+            if matcher.fallback_notice:
+                st.info(matcher.fallback_notice)
+
+            score = int(evaluation.score)
+            schedule_flag = (evaluation.schedule_flag or "OK").strip() or "OK"
+            fit_summary = evaluation.fit_summary.strip()
+            email_subject = evaluation.email_subject.strip()
+            email_body = evaluation.email_body.strip()
+
+            with JobDatabase(settings.db_path) as db:
+                existing = db.get_existing_job(norm_url, ct_hash)
+                if existing is not None:
+                    job_id = int(existing["id"])
+                    db.update_description_and_email(
+                        job_id=job_id,
+                        description=desc_val,
+                        extracted_email=extracted_email,
+                    )
+                else:
+                    inserted_id = db.insert_job(
+                        job_url=final_url,
+                        normalized_url=norm_url,
+                        company_title_hash=ct_hash,
+                        site=source_in,
+                        title=title_val,
+                        company=company_val,
+                        location=location_val,
+                        date_posted="manual",
+                        description=desc_val,
+                        extracted_email=extracted_email,
+                        status="scraped",
+                        status_reason="manual_jd_eval",
+                    )
+                    job_id = int(inserted_id or 0)
+
+                if job_id:
+                    db.update_evaluation(
+                        job_id=job_id,
+                        extracted_email=extracted_email,
+                        score=score,
+                        schedule_flag=schedule_flag,
+                        fit_summary=fit_summary,
+                        email_subject=email_subject,
+                        email_body=email_body,
+                    )
+                    if score < settings.min_score:
+                        db.update_status(
+                            job_id=job_id,
+                            status="skipped",
+                            status_reason=f"Manual JD score {score} < MIN_SCORE {settings.min_score}",
+                        )
+                        route_note = f"Skor bawah had minimum ({settings.min_score}) — ditanda `skipped`."
+                    elif extracted_email:
+                        db.update_status(
+                            job_id=job_id,
+                            status="scraped",
+                            status_reason="gui_pending_review",
+                        )
+                        route_note = "Sedia dalam tab **Review & Buat Gmail Draft**."
+                    else:
+                        _queue_manual_apply(
+                            settings,
+                            db,
+                            job_id=job_id,
+                            row_data={
+                                "title": title_val,
+                                "company": company_val,
+                                "location": location_val,
+                                "site": source_in,
+                                "date_posted": "manual",
+                                "score": score,
+                                "schedule_flag": schedule_flag,
+                                "fit_summary": fit_summary,
+                                "job_url": final_url,
+                                "email_subject": email_subject,
+                            },
+                        )
+                        route_note = "Tiada email HR dijumpai — disimpan dalam tab **Manual Apply**."
+                else:
+                    route_note = "Disimpan untuk paparan."
+
+            st.session_state["last_manual_jd_result"] = {
+                "job_id": job_id,
+                "title": title_val,
+                "company": company_val,
+                "score": score,
+                "schedule_flag": schedule_flag,
+                "fit_summary": fit_summary,
+                "extracted_email": extracted_email or "",
+                "email_subject": email_subject,
+                "email_body": email_body,
+                "route_note": route_note,
+            }
+            st.success(f"Penilaian siap! Skor **{score}/10**. {route_note}")
+
+    last_res = st.session_state.get("last_manual_jd_result")
+    if last_res:
+        with st.container(border=True):
+            st.markdown(
+                f"#### Keputusan Terakhir: Skor {last_res['score']}/10 — "
+                f"{last_res['title']} @ {last_res['company'] or 'Unknown'}"
+            )
+            st.markdown(
+                f"**{_schedule_badge(last_res['schedule_flag'])}** | {last_res['route_note']}"
+            )
+            st.write(f"**Fit Summary:** {last_res['fit_summary']}")
+            st.caption("Subjek Email:")
+            st.code(last_res["email_subject"], language="text")
+            st.caption("Isi Email / Cover Note:")
+            st.code(last_res["email_body"], language="text")
+
+            dr1, dr2 = st.columns([3, 1.3])
+            with dr1:
+                direct_email = st.text_input(
+                    "Email HR untuk terus buat Gmail Draft:",
+                    value=str(last_res.get("extracted_email") or ""),
+                    placeholder="hr@company.com.my",
+                    key="last_manual_jd_hr_email",
+                )
+            with dr2:
+                st.write("")
+                st.write("")
+                if st.button(
+                    "Create Gmail Draft Sekarang",
+                    key="last_manual_jd_draft_btn",
+                    type="primary",
+                    width="stretch",
+                ):
+                    target_id = int(last_res.get("job_id") or 0)
+                    if not target_id:
+                        st.error("Rekod kerja tidak dijumpai dalam database.")
+                    else:
+                        with JobDatabase(settings.db_path) as db:
+                            ok, detail = _create_single_draft(
+                                settings,
+                                db,
+                                job_id=target_id,
+                                to_email=direct_email,
+                                subject=str(last_res["email_subject"]),
+                                body=str(last_res["email_body"]),
+                            )
+                        if ok:
+                            st.success(f"Gmail Draft berjaya dicipta! (ID: `{detail}`)")
+                            st.session_state.pop("last_manual_jd_result", None)
+                            st.rerun()
+                        else:
+                            st.error(detail)
+
+
 def _render_drafted_tab(drafted_rows: list[Any]) -> None:
     st.subheader("Gmail Drafts Siap")
     st.link_button(
@@ -1269,8 +1540,9 @@ def main() -> None:
             quick_sites = st.multiselect(
                 "Portal",
                 options=ALL_JOB_SITES,
-                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ALL_JOB_SITES,
+                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ["indeed", "linkedin"],
                 key="quick_sites",
+                help=_SITE_HELP_TEXT,
             )
         with q2:
             quick_terms = st.multiselect(
@@ -1347,10 +1619,11 @@ def main() -> None:
 
     st.divider()
 
-    tab_review, tab_manual, tab_drafted, tab_history, tab_logs = st.tabs(
+    tab_review, tab_manual, tab_my, tab_drafted, tab_history, tab_logs = st.tabs(
         [
             f"Review & Buat Gmail Draft ({len(pending_review_rows)})",
             f"Manual Apply ({len(manual_rows)})",
+            "JobStreet / MYFutureJobs",
             f"Gmail Drafts Siap ({len(drafted_rows)})",
             f"Sejarah & Semua Kerja ({len(all_rows)})",
             "Log Aktiviti",
@@ -1366,6 +1639,8 @@ def main() -> None:
         )
     with tab_manual:
         _render_manual_tab(settings, manual_rows)
+    with tab_my:
+        _render_manual_jd_tab(settings)
     with tab_drafted:
         _render_drafted_tab(drafted_rows)
     with tab_history:
