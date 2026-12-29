@@ -48,6 +48,12 @@ _JUNK_LOCAL_TOKENS = (
     "legal",
     "abuse",
     "security",
+    "johndoe",
+    "janedoe",
+    "yourname",
+    "youremail",
+    "testuser",
+    "sample",
 )
 
 # Junk / placeholder / job-board relay domains to exclude.
@@ -56,6 +62,10 @@ _JUNK_DOMAINS = frozenset(
         "example.com",
         "example.org",
         "example.net",
+        "email.com",
+        "mail.com",
+        "yoursite.com",
+        "company.com",
         "test.com",
         "domain.com",
         "yourdomain.com",
@@ -226,6 +236,13 @@ def _email_priority(email: str, index: int) -> tuple[int, int]:
     if any(kw in normalized_local for kw in _SECONDARY_HR_KEYWORDS):
         return (2, index)
     return (3, index)
+
+
+def is_hr_priority_email(email: str | None) -> bool:
+    """Return True if `email` looks like a genuine HR/recruitment address."""
+    if not email or _is_junk_email(email):
+        return False
+    return _email_priority(email, 0)[0] <= 2
 
 
 def extract_application_email(description: str, extra_emails: str = "") -> str | None:

@@ -44,6 +44,7 @@ from scraper import (
     find_non_it_title_reason,
     scrape_all_jobs,
 )
+from web_finder import find_company_hr_email, search_linkedin_hiring_posts
 
 logger = logging.getLogger("job_drafter.gui")
 
@@ -224,6 +225,8 @@ def _run_gui_pipeline(
     selected_terms: list[str],
     selected_locations: list[str],
     max_evaluations: int = 25,
+    include_li_posts: bool = True,
+    auto_lookup_hr: bool = True,
 ) -> dict[str, int]:
     """Run scrape + dedup + Gemini matching + routing with live Streamlit progress."""
     summary = {
@@ -233,6 +236,7 @@ def _run_gui_pipeline(
         "title_filtered": 0,
         "evaluated": 0,
         "deferred_eval": 0,
+        "hr_found_web": 0,
         "low_score": 0,
         "pending_review": 0,
         "drafted": 0,
@@ -293,8 +297,27 @@ def _run_gui_pipeline(
                         hours_old=run_settings.hours_old,
                         on_progress=_scrape_progress,
                     )
-                    summary["scraped_raw"] = len(scrape_result.jobs)
+                    all_raw_jobs = list(scrape_result.jobs)
                     summary["errors"] += scrape_result.errors
+
+                    if include_li_posts:
+                        st.write("Mencari posting LinkedIn awam yang menyertakan email HR...")
+
+                        def _post_progress(done: int, total: int, message: str) -> None:
+                            progress_bar.progress(
+                                min(0.45, 0.38 + 0.07 * (done / max(1, total))),
+                                text=f"Fasa 1/3: {message}",
+                            )
+
+                        li_post_jobs = search_linkedin_hiring_posts(
+                            run_settings,
+                            max_per_query=8,
+                            on_progress=_post_progress,
+                        )
+                        all_raw_jobs.extend(li_post_jobs)
+                        st.write(f"Posting LinkedIn dijumpai: **{len(li_post_jobs)}**.")
+
+                    summary["scraped_raw"] = len(all_raw_jobs)
 
                     if scrape_result.disabled_sites:
                         st.warning(
@@ -305,7 +328,7 @@ def _run_gui_pipeline(
                     batch_urls: set[str] = set()
                     batch_hashes: set[str] = set()
 
-                    for job in scrape_result.jobs:
+                    for job in all_raw_jobs:
                         if (
                             job.normalized_url in batch_urls
                             or job.company_title_hash in batch_hashes
@@ -396,6 +419,7 @@ def _run_gui_pipeline(
                 matcher: JobMatcher | None = None
                 drafter: GmailDrafter | None = None
                 li_fetcher = LinkedInDetailFetcher(proxies=run_settings.proxies)
+                company_email_cache: dict[str, tuple[str | None, str]] = {}
                 shown_fallback_notice = False
                 start_frac = 0.45 if scrape_new else 0.05
                 span_frac = 0.95 - start_frac
@@ -533,6 +557,33 @@ def _run_gui_pipeline(
                             status_reason=f"Score {score} < MIN_SCORE {run_settings.min_score}",
                         )
                         continue
+
+                    if not extracted_email and auto_lookup_hr and company.strip():
+                        cache_key = company.strip().lower()
+                        if cache_key not in company_email_cache:
+                            progress_bar.progress(
+                                min(
+                                    0.95,
+                                    start_frac + span_frac * ((idx - 1) / max(1, total_pending)),
+                                ),
+                                text=f"Fasa 3/3: Cari email HR rasmi ({company})...",
+                            )
+                            company_email_cache[cache_key] = find_company_hr_email(
+                                company, run_settings.country_indeed
+                            )
+                        found_email, found_src = company_email_cache[cache_key]
+                        if found_email:
+                            extracted_email = found_email
+                            summary["hr_found_web"] += 1
+                            db.update_draft_fields(
+                                job_id=job_id,
+                                extracted_email=found_email,
+                                email_subject=email_subject,
+                                email_body=email_body,
+                            )
+                            st.write(
+                                f"Jumpa email HR rasmi untuk **{company}**: `{found_email}` ({found_src})"
+                            )
 
                     if extracted_email:
                         if auto_draft and summary["drafted"] < run_settings.max_drafts:
@@ -959,13 +1010,66 @@ def _render_pending_tab(
 def _render_manual_tab(settings: Settings, manual_rows: list[Any]) -> None:
     st.subheader("Manual Apply (Portal Kerja — Tiada Email HR Dijumpai)")
 
-    if settings.manual_apply_csv.is_file():
-        st.download_button(
-            label=f"Muat Turun {settings.manual_apply_csv.name}",
-            data=settings.manual_apply_csv.read_bytes(),
-            file_name=settings.manual_apply_csv.name,
-            mime="text/csv",
-        )
+    top_a, top_b = st.columns([2.2, 1.4])
+    with top_a:
+        if manual_rows and st.button(
+            "Auto-Cari Email HR untuk Semua Kerja Manual Apply",
+            type="primary",
+            width="stretch",
+        ):
+            cache: dict[str, tuple[str | None, str]] = {}
+            found_count = 0
+            prog = st.progress(0.0, text="Memulakan carian email HR rasmi...")
+            with JobDatabase(settings.db_path) as db:
+                for idx, row in enumerate(manual_rows, start=1):
+                    company = str(row["company"] or "").strip()
+                    prog.progress(
+                        (idx - 1) / max(1, len(manual_rows)),
+                        text=f"Semak laman web rasmi ({idx}/{len(manual_rows)}): {company or 'Unknown'}",
+                    )
+                    if not company:
+                        continue
+                    cache_key = company.lower()
+                    if cache_key not in cache:
+                        cache[cache_key] = find_company_hr_email(
+                            company, settings.country_indeed
+                        )
+                    em, src = cache[cache_key]
+                    if em:
+                        db.update_draft_fields(
+                            job_id=int(row["id"]),
+                            extracted_email=em,
+                            email_subject=str(row["email_subject"] or ""),
+                            email_body=str(row["email_body"] or ""),
+                        )
+                        db.update_status(
+                            job_id=int(row["id"]),
+                            status="scraped",
+                            status_reason=f"hr_email_found: {src}",
+                        )
+                        found_count += 1
+            prog.progress(1.0, text="Selesai!")
+            if found_count > 0:
+                st.success(
+                    f"Jumpa **{found_count}** email HR rasmi! "
+                    "Kerja tersebut telah dipindahkan ke tab **Review & Buat Gmail Draft**."
+                )
+                st.rerun()
+            else:
+                st.info(
+                    "Tiada email HR awam ditemui di laman web syarikat tersebut. "
+                    "Awak masih boleh apply terus guna butang **Buka & Apply di Portal**."
+                )
+
+    with top_b:
+        if settings.manual_apply_csv.is_file():
+            st.download_button(
+                label=f"Muat Turun {settings.manual_apply_csv.name}",
+                data=settings.manual_apply_csv.read_bytes(),
+                file_name=settings.manual_apply_csv.name,
+                mime="text/csv",
+                width="stretch",
+            )
 
     if not manual_rows:
         st.info("Tiada kerja dalam senarai Manual Apply.")
@@ -1005,7 +1109,7 @@ def _render_manual_tab(settings: Settings, manual_rows: list[Any]) -> None:
                 st.caption("Isi Surat / Cover Note:")
                 st.code(email_body, language="text")
 
-            m_col1, m_col2 = st.columns([3, 1.2])
+            m_col1, m_col2, m_col3 = st.columns([2.6, 1.1, 1.2])
             with m_col1:
                 manual_email = st.text_input(
                     "Jumpa email HR secara manual? Masukkan di sini:",
@@ -1013,6 +1117,38 @@ def _render_manual_tab(settings: Settings, manual_rows: list[Any]) -> None:
                     key=f"manual_hr_{job_id}",
                 )
             with m_col2:
+                st.write("")
+                st.write("")
+                if st.button(
+                    "Cari Email HR",
+                    key=f"lookup_hr_{job_id}",
+                    width="stretch",
+                ):
+                    with st.spinner(f"Mencari email HR rasmi untuk {company}..."):
+                        found_em, found_src = find_company_hr_email(
+                            company, settings.country_indeed
+                        )
+                    if found_em:
+                        with JobDatabase(settings.db_path) as db:
+                            db.update_draft_fields(
+                                job_id=job_id,
+                                extracted_email=found_em,
+                                email_subject=email_subject,
+                                email_body=email_body,
+                            )
+                            db.update_status(
+                                job_id=job_id,
+                                status="scraped",
+                                status_reason=f"hr_email_found: {found_src}",
+                            )
+                        st.success(
+                            f"Jumpa **`{found_em}`** dari {found_src}! "
+                            "Dipindahkan ke tab **Review & Buat Gmail Draft**."
+                        )
+                        st.rerun()
+                    else:
+                        st.info("Tiada email HR awam dijumpai untuk syarikat ini.")
+            with m_col3:
                 st.write("")
                 st.write("")
                 if st.button(
@@ -1573,6 +1709,20 @@ def main() -> None:
             "buat sementara waktu atau kurangkan kata kunci supaya carian lebih lancar."
         )
 
+    opt1, opt2 = st.columns(2)
+    with opt1:
+        include_li_posts = st.checkbox(
+            "Cari juga Posting LinkedIn (HR post yang ada email)",
+            value=True,
+            help="Cari pos awam recruiter di LinkedIn (`site:linkedin.com/posts`) yang selalu terus letak email HR.",
+        )
+    with opt2:
+        auto_lookup_hr = st.checkbox(
+            "Auto-cari email HR di laman web rasmi syarikat jika iklan tiada email",
+            value=True,
+            help="Semak laman kerjaya rasmi syarikat secara automatik untuk cari `hr@` / `careers@`.",
+        )
+
     btn_col1, btn_col2 = st.columns([2.2, 1.8])
     with btn_col1:
         start_clicked = st.button(
@@ -1611,6 +1761,8 @@ def main() -> None:
                 selected_terms=quick_terms,
                 selected_locations=quick_locations,
                 max_evaluations=max_evaluations,
+                include_li_posts=include_li_posts,
+                auto_lookup_hr=auto_lookup_hr,
             )
             st.toast(
                 f"Siap! Draft: {summary['drafted']} | Review: {summary['pending_review']} | Manual: {summary['manual_apply']}"

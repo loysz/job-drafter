@@ -19,7 +19,7 @@
 - **Skips duplicates and wrong job levels** — Remembers jobs it already checked (even reposts) and skips titles like *Senior*, *Manager*, *Lead*, *Director*, or *Intern* before using your AI quota.
 - **Scores each job & warns about tough schedules** — Gives each job a `1–10` fit score based on your resume and flags posts that mention weekend work, 5.5/6-day weeks, 24/7 shifts, or 5+ years of experience.
 - **Writes honest, natural emails** — Creates a short 120–180 word email using **only** real skills and experience from your PDF resume (no fake or exaggerated claims).
-- **Handles both Email Apply & Portal Apply** — If a real HR email (`hr@`, `careers@`, `jobs@`, etc.) is listed, it prepares a **Gmail Draft** with your PDF resume attached. If there is no HR email, it saves the job link and a ready-to-copy cover note in your **Manual Apply** list.
+- **Handles both Email Apply & Portal Apply** — Finds real HR emails directly inside job posts, **public LinkedIn hiring posts**, or on **official company career pages** to prepare a **Gmail Draft** with your PDF resume attached. If no email is found, it saves the job link and a ready-to-copy cover note in your **Manual Apply** list.
 
 ---
 
@@ -185,6 +185,7 @@ job-drafter/
 ├── config.py               # Loads/saves .env settings & finds your PDF resume
 ├── db.py                   # Local SQLite database (prevents duplicates)
 ├── scraper.py              # Searches Indeed, LinkedIn, and Glassdoor
+├── web_finder.py           # Finds LinkedIn hiring posts & official company HR emails
 ├── matcher.py              # Reads your PDF, finds HR emails & calls Gemini AI
 ├── drafter.py              # Saves emails to Gmail Drafts (draft-only)
 ├── requirements.txt        # List of Python packages to install
@@ -210,6 +211,7 @@ Personal and secret files are **never uploaded to GitHub** (blocked by `.gitigno
 All application code in this repository was built from scratch, and it relies on these awesome open-source projects (installed cleanly via `pip`, never copied into this repo). Huge thanks to their creators and maintainers:
 
 - **[JobSpy (`python-jobspy`)](https://github.com/speedyapply/JobSpy)** by *speedyapply* (MIT License) — Fetches job listings from Indeed, LinkedIn, and Glassdoor.
+- **[ddgs](https://github.com/deedy5/ddgs)** (MIT License) — Searches public LinkedIn hiring posts and official company career pages for HR emails.
 - **[Google GenAI Python SDK (`google-genai`)](https://github.com/googleapis/python-genai)** by *Google* (Apache-2.0 License) — Connects to the Gemini API for job scoring and email writing.
 - **[Streamlit](https://github.com/streamlit/streamlit)** (Apache-2.0 License) — Powers the easy browser-based web dashboard.
 - **[pypdf](https://github.com/py-pdf/pypdf)** (BSD-3-Clause License) — Reads text locally from your PDF resume.
