@@ -21,10 +21,11 @@ from typing import Any
 
 from google import genai
 from google.genai import errors as genai_errors
+from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 from pypdf import PdfReader
 
-from config import Settings
+from config import FALLBACK_GEMINI_MODEL, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -304,20 +305,53 @@ def _build_evaluation_prompt(
 """
 
 
+class DailyQuotaExhaustedError(RuntimeError):
+    """Raised when the daily Free Tier quota is exhausted on all configured models."""
+
+
+def _get_http_status_code(exc: Exception) -> int | None:
+    """Read HTTP status from either `google.genai.errors` or Interactions API errors."""
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    return None
+
+
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    """Detect Google Free Tier daily rate limits (e.g. `20 requests per day`)."""
+    lower = str(exc).lower()
+    status_code = _get_http_status_code(exc)
+    is_rate_limit = (
+        status_code == 429
+        or "too_many_requests" in lower
+        or "rate limit" in lower
+        or "resource_exhausted" in lower
+    )
+    if not is_rate_limit:
+        return False
+    return (
+        "per day" in lower
+        or "daily" in lower
+        or re.search(r"retry in \d+\s*h", lower) is not None
+    )
+
+
 def _is_retryable_api_error(exc: Exception) -> bool:
+    if isinstance(exc, DailyQuotaExhaustedError):
+        return False
+    status_code = _get_http_status_code(exc)
+    if status_code == 429:
+        return True
+    if isinstance(status_code, int):
+        if 400 <= status_code < 500:
+            return False
+        if status_code >= 500:
+            return True
     if isinstance(exc, genai_errors.ServerError):
         return True
     if isinstance(exc, genai_errors.ClientError):
-        code = getattr(exc, "code", None)
-        if code == 429:
-            return True
-        status = (getattr(exc, "status", None) or "").upper()
-        if "RESOURCE_EXHAUSTED" in status:
-            return True
         return False
-    if isinstance(exc, genai_errors.APIError):
-        code = getattr(exc, "code", None)
-        return code == 429 or (isinstance(code, int) and code >= 500)
     if isinstance(exc, (ValidationError, TimeoutError, ConnectionError, OSError)):
         return True
     exc_text = f"{type(exc).__name__} {exc}".lower()
@@ -343,14 +377,21 @@ class JobMatcher:
                 "or environment before running."
             )
         self.model = settings.gemini_model
+        self.fallback_model = FALLBACK_GEMINI_MODEL
+        self.fallback_notice: str | None = None
         self.sender_name = settings.sender_name
         self.delay_seconds = settings.gemini_delay_seconds
         self.max_retries = max(1, settings.gemini_max_retries)
         self.timeout_seconds = max(15.0, float(settings.gemini_timeout_seconds))
         self.resume_text = resume_text
+        # CRITICAL: attempts=1 disables Speakeasy's built-in Retry-After sleep,
+        # which otherwise sleeps for hours on Free Tier daily 429 headers.
         self._client = genai.Client(
             api_key=settings.gemini_api_key,
-            http_options={"timeout": int(self.timeout_seconds * 1000)},
+            http_options=types.HttpOptions(
+                timeout=int(self.timeout_seconds * 1000),
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         )
         self._last_call_ts = 0.0
 
@@ -385,7 +426,9 @@ class JobMatcher:
         )
 
         last_exc: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
+        attempt = 0
+        while attempt < self.max_retries:
+            attempt += 1
             self._pace_requests()
             try:
                 self._last_call_ts = time.monotonic()
@@ -408,9 +451,29 @@ class JobMatcher:
                 return JobEvaluation.model_validate_json(output_text)
             except Exception as exc:
                 last_exc = exc
+                if _is_daily_quota_exhausted(exc):
+                    if self.model != self.fallback_model:
+                        prev_model = self.model
+                        self.model = self.fallback_model
+                        self.fallback_notice = (
+                            f"Kuota harian Free Tier untuk '{prev_model}' telah habis — "
+                            f"bertukar automatik ke '{self.model}'."
+                        )
+                        logger.warning(
+                            "[WARN] Daily Free Tier quota exhausted for '%s'; auto-switching to '%s'.",
+                            prev_model,
+                            self.model,
+                        )
+                        # Do not consume a retry attempt or sleep when switching models.
+                        attempt -= 1
+                        continue
+                    raise DailyQuotaExhaustedError(
+                        f"Daily Free Tier quota exhausted on '{self.model}': {exc}"
+                    ) from exc
+
                 if not _is_retryable_api_error(exc) or attempt >= self.max_retries:
                     raise
-                backoff = min(60.0, (5.0 * (2 ** (attempt - 1)))) * random.uniform(
+                backoff = min(25.0, (4.0 * (2 ** (attempt - 1)))) * random.uniform(
                     0.85, 1.15
                 )
                 logger.warning(

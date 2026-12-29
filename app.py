@@ -29,8 +29,14 @@ from config import (
 from db import JobDatabase
 from drafter import GmailDrafter
 from main import _load_existing_manual_apply_keys, append_manual_apply_row
-from matcher import JobMatcher, extract_application_email, parse_resume_pdf
+from matcher import (
+    DailyQuotaExhaustedError,
+    JobMatcher,
+    extract_application_email,
+    parse_resume_pdf,
+)
 from scraper import (
+    LinkedInDetailFetcher,
     find_excluded_title_keyword,
     find_non_it_title_reason,
     scrape_all_jobs,
@@ -323,6 +329,8 @@ def _run_gui_pipeline(
             )
             matcher: JobMatcher | None = None
             drafter: GmailDrafter | None = None
+            li_fetcher = LinkedInDetailFetcher(proxies=run_settings.proxies)
+            shown_fallback_notice = False
             start_frac = 0.45 if scrape_new else 0.05
             span_frac = 0.95 - start_frac
 
@@ -371,6 +379,31 @@ def _run_gui_pipeline(
                         summary["deferred_eval"] += 1
                         continue
 
+                    if (
+                        site == "linkedin"
+                        and run_settings.linkedin_fetch_description
+                        and not description.strip()
+                        and not li_fetcher.rate_limited
+                    ):
+                        progress_bar.progress(
+                            min(
+                                0.95,
+                                start_frac + span_frac * ((idx - 1) / max(1, total_pending)),
+                            ),
+                            text=f"Fasa 2/3: Ambil deskripsi LinkedIn ({title})...",
+                        )
+                        fetched_desc = li_fetcher.fetch_description(job_url)
+                        if fetched_desc:
+                            description = fetched_desc
+                            extracted_email = extracted_email or extract_application_email(
+                                description
+                            )
+                            db.update_description_and_email(
+                                job_id=job_id,
+                                description=description,
+                                extracted_email=extracted_email,
+                            )
+
                     if matcher is None:
                         matcher = JobMatcher(run_settings, resume_text)
                     try:
@@ -382,6 +415,13 @@ def _run_gui_pipeline(
                             date_posted=date_posted,
                             description=description,
                         )
+                    except DailyQuotaExhaustedError as exc:
+                        st.warning(
+                            "Kuota harian Free Tier Gemini untuk kedua-dua model telah penuh. "
+                            "Baki kerja disimpan selamat dalam status `scraped` (pending) — "
+                            f"cuba semula esok atau guna kunci Paid Tier. ({exc})"
+                        )
+                        break
                     except Exception as exc:
                         summary["errors"] += 1
                         db.update_status(
@@ -391,6 +431,10 @@ def _run_gui_pipeline(
                         )
                         st.warning(f"Ralat menilai '{title} @ {company}': {exc}")
                         continue
+
+                    if matcher.fallback_notice and not shown_fallback_notice:
+                        st.info(matcher.fallback_notice)
+                        shown_fallback_notice = True
 
                     score = int(evaluation.score)
                     schedule_flag = (evaluation.schedule_flag or "OK").strip() or "OK"
@@ -537,6 +581,7 @@ def _render_sidebar(settings: Settings) -> None:
                 "Gemini Model",
                 options=model_options,
                 index=model_options.index(settings.gemini_model),
+                help="gemini-helium ada had Free Tier 20/hari — jika penuh, app automatik bertukar ke gemini-3.5-flash-lite.",
             )
             sender_name_input = st.text_input(
                 "Nama Pengirim (Sign-off)",
@@ -586,6 +631,12 @@ def _render_sidebar(settings: Settings) -> None:
                 height=100,
                 help="Letak satu lokasi setiap baris supaya koma dalam 'Selangor, Malaysia' kekal utuh.",
             )
+            proxies_input = st.text_input(
+                "Proxy (Pilihan — kosongkan jika guna Wi-Fi biasa)",
+                value="; ".join(settings.proxies),
+                placeholder="Contoh: http://user:pass@host:port",
+                help="Tak wajib diisi. Guna hanya jika anda ada proxy sendiri untuk kurangkan had LinkedIn 429.",
+            )
 
             submitted = st.form_submit_button(
                 "Simpan Tetapan (Save Settings)",
@@ -606,6 +657,7 @@ def _render_sidebar(settings: Settings) -> None:
                     "JOB_SITES": ",".join(sites_input or ALL_JOB_SITES),
                     "SEARCH_TERMS": ",".join(cleaned_terms or settings.search_terms),
                     "LOCATIONS": "; ".join(cleaned_locations or settings.locations),
+                    "PROXIES": proxies_input.strip(),
                 }
                 save_env_updates(updates)
                 st.success("Tetapan berjaya disimpan ke .env!")

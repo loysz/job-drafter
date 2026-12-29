@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import pandas as pd
+import requests
+from bs4 import BeautifulSoup
 from jobspy import scrape_jobs
+from markdownify import markdownify as md_convert
 
 from config import Settings
 from db import compute_company_title_hash, normalize_job_url
@@ -50,7 +53,13 @@ def _compile_exclusion_pattern(excluded_keywords: list[str]) -> re.Pattern[str] 
     cleaned = [kw.strip() for kw in excluded_keywords if kw and kw.strip()]
     if not cleaned:
         return None
-    alternatives = "|".join(re.escape(kw) for kw in cleaned)
+    parts: list[str] = []
+    for kw in cleaned:
+        if kw.lower() == "vp":
+            parts.append(r"vp\d*")
+        else:
+            parts.append(re.escape(kw))
+    alternatives = "|".join(parts)
     # Non-letter boundaries prevent false positives such as "Internal" matching "Intern".
     return re.compile(rf"(?<![a-zA-Z])(?:{alternatives})(?![a-zA-Z])", re.IGNORECASE)
 
@@ -61,15 +70,27 @@ _IT_ACRONYM_RE = re.compile(
 )
 
 _IT_SUBSTRING_KEYWORDS = (
-    "tech",
-    "system",
-    "network",
-    "support",
+    "information technology",
+    "it support",
+    "tech support",
+    "technical support",
+    "system support",
+    "systems support",
+    "desktop support",
+    "deskside",
+    "desktop",
     "helpdesk",
     "help desk",
     "service desk",
-    "deskside",
-    "desktop",
+    "application support",
+    "infra support",
+    "onsite support",
+    "support engineer",
+    "support specialist",
+    "support analyst",
+    "tech",
+    "system",
+    "network",
     "server",
     "cloud",
     "infra",
@@ -187,6 +208,84 @@ def _is_unsupported_config_error(exc: Exception) -> bool:
     return any(marker in msg for marker in markers)
 
 
+_LINKEDIN_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+class LinkedInDetailFetcher:
+    """Politely fetches full LinkedIn job descriptions only for kept IT listings."""
+
+    def __init__(
+        self,
+        proxies: list[str] | None = None,
+        delay_range: tuple[float, float] = (2.0, 3.5),
+    ) -> None:
+        self.proxies = [p.strip() for p in (proxies or []) if p and p.strip()]
+        self.delay_range = delay_range
+        self.rate_limited = False
+        self._fetched_count = 0
+
+    def _next_proxy_dict(self) -> dict[str, str] | None:
+        if not self.proxies:
+            return None
+        chosen = self.proxies[self._fetched_count % len(self.proxies)]
+        if "://" not in chosen:
+            chosen = f"http://{chosen}"
+        return {"http": chosen, "https": chosen}
+
+    def fetch_description(self, job_url: str) -> str:
+        """Fetch markdown job description for a single LinkedIn `/jobs/view/` URL."""
+        if self.rate_limited or not job_url or "linkedin.com" not in job_url.lower():
+            return ""
+
+        match = re.search(r"/jobs/view/(?:[^/?#]*-)?(\d+)", job_url)
+        view_url = (
+            f"https://www.linkedin.com/jobs/view/{match.group(1)}"
+            if match
+            else job_url.strip()
+        )
+
+        if self._fetched_count > 0:
+            time.sleep(random.uniform(*self.delay_range))
+
+        self._fetched_count += 1
+        try:
+            response = requests.get(
+                view_url,
+                headers=_LINKEDIN_HEADERS,
+                proxies=self._next_proxy_dict(),
+                timeout=15,
+            )
+        except Exception as exc:
+            logger.warning("[WARN] LinkedIn detail fetch error for %s: %s", view_url, exc)
+            return ""
+
+        if response.status_code in {429, 999}:
+            self.rate_limited = True
+            logger.warning(
+                "[WARN] LinkedIn rate limit (HTTP %d) — pausing full-description fetches "
+                "for remaining LinkedIn cards this run.",
+                response.status_code,
+            )
+            return ""
+
+        if response.status_code != 200:
+            return ""
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        div_content = soup.find("div", class_="show-more-less-html__markup")
+        if not div_content:
+            return ""
+        text = md_convert(str(div_content), heading_style="ATX")
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def _polite_sleep(base_seconds: float) -> None:
     if base_seconds <= 0:
         return
@@ -258,6 +357,12 @@ def scrape_all_jobs(
                     _polite_sleep(settings.scrape_delay_seconds)
                 first_request = False
 
+                # Two-stage LinkedIn fetching: keep initial search lightweight
+                # (1 request/query) and lazily fetch full descriptions only for
+                # deduplicated, IT-relevant jobs via LinkedInDetailFetcher.
+                li_fetch_desc = (
+                    False if site_key == "linkedin" else settings.linkedin_fetch_description
+                )
                 candidate_kwargs: dict[str, Any] = {
                     "site_name": [site_key],
                     "search_term": search_term,
@@ -265,10 +370,12 @@ def scrape_all_jobs(
                     "results_wanted": settings.results_per_query,
                     "hours_old": effective_hours_old,
                     "country_indeed": settings.country_indeed,
-                    "linkedin_fetch_description": settings.linkedin_fetch_description,
+                    "linkedin_fetch_description": li_fetch_desc,
                     "description_format": "markdown",
                     "verbose": 0,
                 }
+                if settings.proxies:
+                    candidate_kwargs["proxies"] = settings.proxies
                 call_kwargs = {
                     k: v for k, v in candidate_kwargs.items() if k in accepted_params
                 }

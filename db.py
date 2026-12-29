@@ -367,3 +367,24 @@ class JobDatabase:
             (extracted_email, email_subject, email_body, now, job_id),
         )
         self._conn.commit()
+
+    def update_description_and_email(
+        self,
+        *,
+        job_id: int,
+        description: str,
+        extracted_email: Optional[str],
+    ) -> None:
+        """Save a lazily fetched full job description and any extracted HR email."""
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE jobs
+            SET description = ?,
+                extracted_email = ?,
+                updated_at = ?
+            WHERE id = ?;
+            """,
+            (description, extracted_email, now, job_id),
+        )
+        self._conn.commit()

@@ -88,7 +88,7 @@ Drop your resume PDF into this folder as `resume.pdf` (any `.pdf` filename works
 3. Copy the key (starts with `AIza...`). You will paste it into the dashboard's left sidebar (or into `.env`).
 
 **Which model should I pick?**
-- `gemini-helium` *(default — recommended)* — Best balance of speed and email quality, works on the free tier.
+- `gemini-helium` *(default — recommended)* — Best balance of speed and email quality on the free tier (~20 requests/day). If that daily limit is reached, the app automatically switches to `gemini-3.5-flash-lite`.
 - `gemini-3.5-flash-lite` — Fastest and lightest on quota for large scans.
 - `gemini-4-neon` — Stronger reasoning for complex roles (requires paid billing).
 
@@ -155,7 +155,7 @@ python main.py --max-drafts 10
 | Setting | Default | What It Controls |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | *(required)* | Your API key from Google AI Studio |
-| `GEMINI_MODEL` | `gemini-helium` | Gemini model used for scoring and drafting |
+| `GEMINI_MODEL` | `gemini-helium` | Gemini model used (auto-falls back to `gemini-3.5-flash-lite` when daily free quota runs out) |
 | `SENDER_NAME` | *(blank)* | Name for your email sign-off (uses your resume if blank) |
 | `MIN_SCORE` | `7` | Lowest score (`1–10`) needed to keep a job |
 | `MAX_DRAFTS` | `10` | Maximum Gmail Drafts created per run |
@@ -166,6 +166,7 @@ python main.py --max-drafts 10
 | `SEARCH_TERMS` | IT Executive & support roles | Job titles to search (comma-separated) |
 | `LOCATIONS` | Selangor, KL, Cyberjaya, Shah Alam | Locations to search (comma-separated) |
 | `EXCLUDED_TITLE_KEYWORDS` | Senior, Lead, Manager, Head, Director, Principal, Architect, Intern, Internship | Title words to skip automatically |
+| `PROXIES` | *(blank)* | Optional proxy URL(s) for scraping (comma/semicolon-separated; not needed on normal Wi-Fi) |
 | `RESUME_FILE` | *(auto-detect)* | Resume PDF path (`resume.pdf` or newest `*.pdf` if blank) |
 
 ---

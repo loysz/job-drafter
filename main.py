@@ -23,8 +23,14 @@ from db import (
     normalize_job_url,
 )
 from drafter import GmailDrafter
-from matcher import JobMatcher, extract_application_email, parse_resume_pdf
+from matcher import (
+    DailyQuotaExhaustedError,
+    JobMatcher,
+    extract_application_email,
+    parse_resume_pdf,
+)
 from scraper import (
+    LinkedInDetailFetcher,
     find_excluded_title_keyword,
     find_non_it_title_reason,
     scrape_all_jobs,
@@ -391,6 +397,7 @@ def run_pipeline(
 
     matcher: JobMatcher | None = None
     drafter: GmailDrafter | None = None
+    li_fetcher = LinkedInDetailFetcher(proxies=settings.proxies)
 
     with JobDatabase(settings.db_path) as db:
         pre_existing_pending_ids = {
@@ -528,11 +535,34 @@ def run_pipeline(
                     )
                     continue
 
+                if (
+                    site == "linkedin"
+                    and settings.linkedin_fetch_description
+                    and not description.strip()
+                    and not li_fetcher.rate_limited
+                ):
+                    logger.info(
+                        "[SCRAPE] Fetching LinkedIn full description: %s @ %s",
+                        title,
+                        company or "Unknown",
+                    )
+                    fetched_desc = li_fetcher.fetch_description(job_url)
+                    if fetched_desc:
+                        description = fetched_desc
+                        extracted_email = extracted_email or extract_application_email(
+                            description
+                        )
+                        db.update_description_and_email(
+                            job_id=job_id,
+                            description=description,
+                            extracted_email=extracted_email,
+                        )
+
                 if matcher is None:
                     matcher = JobMatcher(settings, resume_text)
                 logger.info(
                     "[MATCH] Evaluating via %s: %s @ %s (email=%s)",
-                    settings.gemini_model,
+                    matcher.model,
                     title,
                     company or "Unknown",
                     extracted_email or "none",
@@ -546,6 +576,13 @@ def run_pipeline(
                         date_posted=date_posted,
                         description=description,
                     )
+                except DailyQuotaExhaustedError as exc:
+                    logger.warning(
+                        "[WARN] Stopping AI evaluation early (daily quota reached); "
+                        "remaining jobs stay pending in jobs.db. Details: %s",
+                        exc,
+                    )
+                    break
                 except Exception as exc:
                     stats.pipeline_errors += 1
                     logger.error(

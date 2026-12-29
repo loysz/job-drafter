@@ -26,6 +26,7 @@ PLACEHOLDER_API_KEY = "your_gemini_api_key_here"
 #   - "gemini-3.5-flash-lite" (lowest cost, fastest for high throughput)
 #   - "gemini-4-neon"         (deeper reasoning, higher cost)
 DEFAULT_GEMINI_MODEL = "gemini-helium"
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 DEFAULT_RESUME_FILENAME = "resume.pdf"
 
@@ -50,6 +51,7 @@ DEFAULT_LOCATIONS = [
 DEFAULT_EXCLUDED_TITLE_KEYWORDS = [
     "Senior",
     "Sr",
+    "VP",
     "Lead",
     "Manager",
     "Head",
@@ -99,6 +101,20 @@ def _env_list(name: str, default: list[str]) -> list[str]:
         return list(default)
     items = [item.strip() for item in raw.split(",") if item.strip()]
     return items if items else list(default)
+
+
+def _env_proxies(name: str) -> list[str]:
+    """Parse optional proxy URLs separated by commas, semicolons, or newlines."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return []
+    items: list[str] = []
+    for chunk in raw.replace("\r", "\n").split("\n"):
+        for part in chunk.replace(";", ",").split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items
 
 
 def _env_locations(name: str, default: list[str]) -> list[str]:
@@ -188,6 +204,7 @@ class Settings:
     excluded_title_keywords: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXCLUDED_TITLE_KEYWORDS)
     )
+    proxies: list[str] = field(default_factory=list)
 
 
 def _resolve_resume_path() -> Path:
@@ -255,6 +272,7 @@ def load_settings(
         excluded_title_keywords=_env_list(
             "EXCLUDED_TITLE_KEYWORDS", DEFAULT_EXCLUDED_TITLE_KEYWORDS
         ),
+        proxies=_env_proxies("PROXIES"),
     )
 
 
