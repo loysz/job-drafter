@@ -506,14 +506,15 @@ def run_sheets_sync(
                         found_email,
                     )
 
-        if create_drafts and not quota_exhausted:
+        if create_drafts:
             draft_candidates = active_tracker.load_good_jobs_needing_draft()
-            # Cap existing-row backfill drafting per run to protect Gemini Free Tier.
-            handled_existing = 0
+            # Cap only new Gemini draft generations at 5 per run; ready rows in
+            # `Draf Email` can become Gmail Drafts immediately with 0 AI calls.
+            gemini_drafts_generated = 0
             for item in draft_candidates:
-                if handled_existing >= 5:
-                    break
                 if item["has_draft_text"] and active_drafter is None:
+                    continue
+                if not item["has_draft_text"] and (quota_exhausted or gemini_drafts_generated >= 5):
                     continue
                 if stats["drafts_created"] >= effective_max_drafts and active_drafter is not None:
                     break
@@ -542,7 +543,7 @@ def run_sheets_sync(
                             exc,
                         )
                         quota_exhausted = True
-                        break
+                        continue
                     except Exception as exc:
                         logger.warning(
                             "[WARN] Failed backfill draft for row %d (%s): %s",
@@ -551,12 +552,12 @@ def run_sheets_sync(
                             exc,
                         )
                         continue
+                    gemini_drafts_generated += 1
                     subj = email_draft.email_subject
                     body = email_draft.email_body
                     new_draft_text = _format_draft_cell(subj, body)
                     stats["emails_drafted"] += 1
 
-                handled_existing += 1
                 new_status = (
                     "Draft Gmail Siap"
                     if _attempt_gmail_draft(email, subj, body)

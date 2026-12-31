@@ -446,36 +446,40 @@ def scrape_maukerja_jobs(
     return jobs, errors
 
 
-def _build_google_jobs_queries(settings: Settings) -> list[str]:
-    """Group search terms into a small quota-safe set of Google Jobs OR queries."""
+_GOOGLE_JOBS_PRIORITY_TERMS = (
+    "IT Executive",
+    "IT Support Executive",
+    "IT Support Engineer",
+)
+
+
+def _build_google_jobs_specs(settings: Settings) -> list[tuple[str, str]]:
+    """Build up to `serpapi_max_queries` clean `(term, location)` queries (no OR / chips)."""
     cap = max(1, int(getattr(settings, "serpapi_max_queries", 3) or 3))
     terms = [t.strip() for t in settings.search_terms if t and t.strip()]
     if not terms:
         terms = ["IT Executive"]
 
-    # Pick concise top Malaysian locations so queries stay readable and broad.
-    locs: list[str] = []
-    for raw_loc in settings.locations:
-        short = re.sub(r",\s*malaysia\s*$", "", raw_loc.strip(), flags=re.IGNORECASE).strip()
-        if short and short not in locs:
-            locs.append(short)
-        if len(locs) >= 2:
-            break
-    loc_suffix = " ".join(locs) if locs else "Selangor Kuala Lumpur"
+    # Prefer the highest-yield Malaysian IT terms first when present.
+    prioritized: list[str] = []
+    term_by_lower = {t.lower(): t for t in terms}
+    for pref in _GOOGLE_JOBS_PRIORITY_TERMS:
+        match = term_by_lower.get(pref.lower())
+        if match and match not in prioritized:
+            prioritized.append(match)
+    for t in terms:
+        if t not in prioritized:
+            prioritized.append(t)
 
-    # Distribute terms evenly across at most `cap` OR-joined queries.
-    group_count = min(cap, len(terms))
-    groups: list[list[str]] = [[] for _ in range(group_count)]
-    for idx, term in enumerate(terms):
-        groups[idx % group_count].append(term)
+    locs = [loc.strip() for loc in settings.locations if loc and loc.strip()]
+    if not locs:
+        locs = ["Selangor, Malaysia", "Kuala Lumpur, Malaysia"]
+    top_locs = locs[:2]
 
-    queries: list[str] = []
-    for grp in groups:
-        if len(grp) == 1:
-            queries.append(f"{grp[0]} {loc_suffix}")
-        else:
-            queries.append(f"{' OR '.join(grp)} {loc_suffix}")
-    return queries
+    specs: list[tuple[str, str]] = []
+    for idx, term in enumerate(prioritized[:cap]):
+        specs.append((term, top_locs[idx % len(top_locs)]))
+    return specs
 
 
 def scrape_google_jobs_serpapi(
@@ -483,47 +487,41 @@ def scrape_google_jobs_serpapi(
     hours_old: int | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[ScrapedJob], int]:
-    """Fetch Google Jobs Malaysia listings via SerpAPI using compact quota-safe queries."""
+    """Fetch Google Jobs Malaysia listings via SerpAPI using official `q` + `location` params.
+
+    Note: Google deprecated the legacy `chips` parameter on `google_jobs`; deduplication
+    against previously processed listings is handled by the Sheets `Seen` tab / SQLite DB.
+    """
     if not settings.serpapi_key:
         return [], 0
 
-    effective_hours_old = settings.hours_old if hours_old is None else hours_old
-    if effective_hours_old <= 24:
-        chips = "date_posted:today"
-    elif effective_hours_old <= 72:
-        chips = "date_posted:3days"
-    elif effective_hours_old <= 168:
-        chips = "date_posted:week"
-    else:
-        chips = "date_posted:month"
-
+    _ = hours_old  # Kept for signature compatibility; `chips` is deprecated by Google.
     jobs: list[ScrapedJob] = []
     seen_urls: set[str] = set()
     errors = 0
-    queries = _build_google_jobs_queries(settings)
-    total = max(1, len(queries))
+    specs = _build_google_jobs_specs(settings)
+    total = max(1, len(specs))
     stop_early = False
-    default_loc = ", ".join(settings.locations[:2]) or "Selangor, Malaysia"
 
-    for idx, query_str in enumerate(queries, start=1):
+    for idx, (term, loc) in enumerate(specs, start=1):
         if stop_early:
             break
         if on_progress is not None:
             on_progress(
                 idx - 1,
                 total,
-                f"Scraping Google Jobs (SerpAPI {idx}/{total}): '{query_str}'",
+                f"Scraping Google Jobs (SerpAPI {idx}/{total}): '{term}' in '{loc}'",
             )
         if idx > 1:
             time.sleep(1.0)
 
-        logger.info("[SCRAPE] site=google | query=%r | chips=%s", query_str, chips)
+        logger.info("[SCRAPE] site=google | query=%r | location=%r", term, loc)
         params = {
             "engine": "google_jobs",
-            "q": query_str,
+            "q": term,
+            "location": loc,
             "gl": "my",
             "hl": "en",
-            "chips": chips,
             "api_key": settings.serpapi_key,
         }
         try:
@@ -532,7 +530,7 @@ def scrape_google_jobs_serpapi(
             )
         except Exception as exc:
             errors += 1
-            logger.warning("[WARN] SerpAPI error for %r: %s", query_str, exc)
+            logger.warning("[WARN] SerpAPI error for %r in %r: %s", term, loc, exc)
             continue
 
         if resp.status_code in {401, 403, 429}:
@@ -545,17 +543,21 @@ def scrape_google_jobs_serpapi(
             continue
         if resp.status_code != 200:
             errors += 1
-            logger.warning("[WARN] SerpAPI HTTP %d for %r", resp.status_code, query_str)
+            logger.warning("[WARN] SerpAPI HTTP %d for %r", resp.status_code, term)
             continue
 
         payload = resp.json()
+        if payload.get("error"):
+            logger.warning("[WARN] SerpAPI returned error for %r: %s", term, payload["error"])
+            continue
+
         added = 0
         for item in payload.get("jobs_results") or []:
             title = str(item.get("title") or "").strip()
             if not title:
                 continue
             company = str(item.get("company_name") or "").strip()
-            location = str(item.get("location") or default_loc).strip()
+            location = str(item.get("location") or loc).strip()
             description = str(item.get("description") or "").strip()
             extensions = item.get("detected_extensions") or {}
             date_posted = str(extensions.get("posted_at") or "").strip()
