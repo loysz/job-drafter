@@ -28,7 +28,7 @@
 ```text
 +-----------------------------------+
 | 1. Find recent IT jobs            |
-|    Indeed, LinkedIn & Glassdoor   |
+|    Indeed, LinkedIn & MauKerja    |
 +-----------------+-----------------+
                   |
                   v
@@ -39,17 +39,20 @@
                   |
                   v
 +-----------------------------------+
-| 3. Score & write email with AI    |
-|    Gemini compares job vs PDF CV  |
+| 3. Score fit with Gemini AI       |
+|    Score 1-10 + schedule warning  |
 +-----------------+-----------------+
                   |
-        +---------+---------+
-        |                   |
-        v                   v
-  [HR email found]    [No HR email]
-  Save to Gmail       Save job link +
-  Drafts (with CV)    cover note in
-  (NEVER auto-sends)  Manual Apply CSV
+                  v
++-----------------------------------+
+| 4. Find HR emails across the web  |
+|    Career pages, LinkedIn & web   |
++-----------------+-----------------+
+                  |
+                  v
+  Pick a job -> write your own email
+  (or optional AI helper) -> save to
+  Gmail Drafts (NEVER auto-sends)
 ```
 
 1. **Find recent jobs** — Searches your chosen job titles, locations, and posting age (for example, the last 72 hours).
@@ -119,17 +122,15 @@ On Windows 11, you have two double-click options:
 *(On macOS/Linux, run `streamlit run app.py` inside your virtual environment.)*
 
 Inside the dashboard *(note: UI labels mix simple English and Malay for Malaysian job seekers)*:
-- **Left Sidebar (`Tetapan`)**: Paste your **Gemini API Key**, pick your model, set your sign-off name, adjust your minimum score, draft limit, locations, job titles, or upload a new resume PDF. Click **Save Settings** to store everything in `.env`.
-- **Two Modes**:
-  1. **Review First** — Finds and scores jobs, then lets you edit the recipient, subject, and email body before clicking **Create Gmail Draft**.
-  2. **1-Click Auto-Draft** — Finds, scores, and saves high-scoring matches straight into **Gmail Drafts** (still never sends emails).
-- **Six Tabs**:
-  1. **Review & Create Gmail Draft** — High-scoring jobs with HR emails ready to check and save as drafts.
-  2. **Manual Apply** — Jobs without an HR email, with portal links, a copyable cover note, CSV download, and a box to paste an HR email manually if you find one.
-  3. **JobStreet / MYFutureJobs** — 1-click links to Malaysia job portals (**JobStreet MY**, **MYFutureJobs**, **Hiredly**, **Ricebowl**) plus a **Paste JD** form to score any job description and draft an email/cover note instantly.
-  4. **Gmail Drafts Siap** — Drafts already created, with a button to open Gmail Drafts.
-  5. **History & All Jobs** — Search every job checked so far, retry errors, and preview the text extracted from your resume.
-  6. **Log Aktiviti** — View, filter (`WARN`/`ERROR`), download, or clear `app.log` directly in your browser.
+- **Minimalist Left Sidebar**: Shows compact status indicators, a collapsed **`Tetapan`** panel (API key, model, score, portals, locations, resume upload), and the **`Matikan App (Stop Server)`** button.
+- **Simple 3-Step Workflow**:
+  1. **`1. Cari & Nilai Kerja`** — Searches job boards (plus optional public LinkedIn posts), skips duplicates/senior/non-IT roles, and uses Gemini to **score fit only** (`1–10`, summary & schedule flag — faster and saves quota).
+  2. **`2. Cari Email HR Serata Web`** — Searches official company career/contact pages, public LinkedIn hiring posts, and web-wide HR email queries for companies in your good-jobs list.
+  3. **Pick a job & write your own email** — Select a job from the clean table, write your own message (or click the optional **`Tolong Karangkan Ayat (AI)`** helper button), and save directly to **Gmail Drafts** (never auto-sends).
+- **Three Clean Tabs**:
+  1. **`Senarai Kerja Bagus`** — All high-scoring jobs in one place (with HR email filter, clickable job links, per-company HR lookup, and Gmail Draft editor).
+  2. **`Gmail Drafts Siap`** — Completed drafts with a button to open Gmail Drafts.
+  3. **`Lain-Lain (Semua Rekod, Paste JD & Log)`** — Full `jobs.db` history, Malaysia portal quick links + score-only Paste JD form (**Google Jobs MY**, **MauKerja MY**, **JobStreet MY**, **MYFutureJobs**, **Hiredly**, **Ricebowl**), and live `app.log` viewer.
 
 ### Option 2: Command Line (`main.py`)
 
@@ -185,7 +186,7 @@ job-drafter/
 ├── main.py                 # Command-line version
 ├── config.py               # Loads/saves .env settings & finds your PDF resume
 ├── db.py                   # Local SQLite database (prevents duplicates)
-├── scraper.py              # Searches Indeed, LinkedIn, and Glassdoor
+├── scraper.py              # Searches Indeed, LinkedIn, MauKerja & optional Google Jobs (SerpAPI)
 ├── web_finder.py           # Finds LinkedIn hiring posts & official company HR emails
 ├── matcher.py              # Reads your PDF, finds HR emails & calls Gemini AI
 ├── drafter.py              # Saves emails to Gmail Drafts (draft-only)

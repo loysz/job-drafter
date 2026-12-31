@@ -267,7 +267,12 @@ def find_company_hr_email(
     company: str,
     country: str = "Malaysia",
 ) -> tuple[str | None, str]:
-    """Search official company career/contact pages for a valid HR email address.
+    """Search across 3 progressive web angles for a company's valid HR email address.
+
+    Angles tried in order (stopping immediately on the first HR-priority email):
+      1. Official career/contact pages (snippets + fetching up to 3 pages).
+      2. Public LinkedIn hiring posts mentioning the company.
+      3. Web-wide search targeting `"hr@" OR "careers@" OR "career@" OR "recruit@"`.
 
     Returns `(email, source_url)` or `(None, "")`.
     """
@@ -275,55 +280,77 @@ def find_company_hr_email(
     if cleaned_company.lower() in _GENERIC_COMPANIES or len(cleaned_company) < 2:
         return (None, "")
 
-    query = f'"{cleaned_company}" {country} careers hr email'
-    results = _web_search(query, max_results=6)
-    if not results:
-        return (None, "")
+    fallback_email: tuple[str, str] | None = None
 
-    # Step A: Check search snippets first for a clear HR/recruitment email.
-    for item in results:
+    # Angle 1: Official company career/contact pages.
+    query_official = f'"{cleaned_company}" {country} careers hr email'
+    results_official = _web_search(query_official, max_results=6)
+    if results_official:
+        for item in results_official:
+            snippet_text = f"{item['title']}\n{item['body']}"
+            em = extract_application_email(snippet_text)
+            if em and is_hr_priority_email(em):
+                return (em, item["href"])
+
+        candidates = [
+            item["href"] for item in results_official if not _is_skipped_domain(item["href"])
+        ]
+        ranked_urls = [
+            url
+            for _, url in sorted(
+                enumerate(candidates),
+                key=lambda pair: _rank_company_url(pair[1], pair[0]),
+            )
+        ]
+
+        for page_url in ranked_urls[:3]:
+            try:
+                resp = requests.get(page_url, headers=_WEB_HEADERS, timeout=10)
+            except Exception as exc:
+                logger.warning("[WARN] Failed to fetch %s for HR email: %s", page_url, exc)
+                continue
+            if resp.status_code != 200 or "text/html" not in resp.headers.get(
+                "Content-Type", "text/html"
+            ).lower():
+                continue
+
+            extracted_text = _extract_visible_text_and_mailto(resp.text)
+            email = extract_application_email(extracted_text)
+            if not email:
+                continue
+            if is_hr_priority_email(email):
+                return (email, page_url)
+
+            # Keep a generic email on the same company domain only as secondary fallback.
+            page_host = (urlparse(page_url).netloc or "").lower().lstrip("www.")
+            email_domain = email.split("@", 1)[-1].lower()
+            if fallback_email is None and page_host and (
+                email_domain == page_host or page_host.endswith(f".{email_domain}")
+            ):
+                fallback_email = (email, page_url)
+
+    # Angle 2: Public LinkedIn hiring posts by/about that company.
+    time.sleep(1.0)
+    query_linkedin = f'site:linkedin.com/posts "{cleaned_company}" hiring resume'
+    results_linkedin = _web_search(query_linkedin, max_results=6)
+    for item in results_linkedin:
+        snippet_text = f"{item['title']}\n{item['body']}"
+        em = extract_application_email(snippet_text)
+        if not em:
+            continue
+        if is_hr_priority_email(em):
+            return (em, item["href"])
+        if fallback_email is None:
+            fallback_email = (em, item["href"])
+
+    # Angle 3: Web-wide HR/careers email pattern search.
+    time.sleep(1.0)
+    query_wide = f'"{cleaned_company}" {country} "hr@" OR "careers@" OR "career@" OR "recruit@"'
+    results_wide = _web_search(query_wide, max_results=6)
+    for item in results_wide:
         snippet_text = f"{item['title']}\n{item['body']}"
         em = extract_application_email(snippet_text)
         if em and is_hr_priority_email(em):
             return (em, item["href"])
-
-    # Step B: Fetch up to 3 official career/contact pages politely.
-    candidates = [
-        item["href"] for item in results if not _is_skipped_domain(item["href"])
-    ]
-    ranked_urls = [
-        url
-        for _, url in sorted(
-            enumerate(candidates),
-            key=lambda pair: _rank_company_url(pair[1], pair[0]),
-        )
-    ]
-
-    fallback_email: tuple[str, str] | None = None
-    for page_url in ranked_urls[:3]:
-        try:
-            resp = requests.get(page_url, headers=_WEB_HEADERS, timeout=10)
-        except Exception as exc:
-            logger.warning("[WARN] Failed to fetch %s for HR email: %s", page_url, exc)
-            continue
-        if resp.status_code != 200 or "text/html" not in resp.headers.get(
-            "Content-Type", "text/html"
-        ).lower():
-            continue
-
-        extracted_text = _extract_visible_text_and_mailto(resp.text)
-        email = extract_application_email(extracted_text)
-        if not email:
-            continue
-        if is_hr_priority_email(email):
-            return (email, page_url)
-
-        # Keep a generic email on the same company domain only as secondary fallback.
-        page_host = (urlparse(page_url).netloc or "").lower().lstrip("www.")
-        email_domain = email.split("@", 1)[-1].lower()
-        if fallback_email is None and page_host and (
-            email_domain == page_host or page_host.endswith(f".{email_domain}")
-        ):
-            fallback_email = (email, page_url)
 
     return fallback_email if fallback_email is not None else (None, "")

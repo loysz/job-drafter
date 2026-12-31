@@ -17,7 +17,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -138,6 +138,38 @@ _SYSTEM_INSTRUCTION = (
     "experience that are not explicitly present in the provided resume. Always return "
     "valid JSON matching the required schema."
 )
+
+_SCORE_SYSTEM_INSTRUCTION = (
+    "You are an honest, concise career assistant helping an entry-to-mid level IT "
+    "candidate evaluate Malaysian job postings against their resume. Do NOT draft an "
+    "application email. Always return valid JSON matching the required schema."
+)
+
+_SchemaT = TypeVar("_SchemaT", bound=BaseModel)
+
+
+class JobFitScore(BaseModel):
+    """Lightweight fit-only evaluation returned by Gemini (no email draft)."""
+
+    score: int = Field(
+        ge=1,
+        le=10,
+        description=(
+            "Overall fit score from 1 (poor fit) to 10 (strong fit) considering "
+            "technical alignment, experience level, location, and schedule compatibility "
+            "with a weekend Master's degree."
+        ),
+    )
+    fit_summary: str = Field(
+        description="1-2 concise sentences summarizing fit, strengths, and any gaps."
+    )
+    schedule_flag: str = Field(
+        description=(
+            "Short warning describing mandatory weekend shifts, 5.5/6-day workweeks, "
+            "24/7 rotational shifts, heavy on-call duties, or 5+ years senior experience "
+            "requirements if mentioned; otherwise exactly 'OK'."
+        )
+    )
 
 
 class JobEvaluation(BaseModel):
@@ -266,6 +298,46 @@ def extract_application_email(description: str, extra_emails: str = "") -> str |
         enumerate(candidates), key=lambda pair: _email_priority(pair[1], pair[0])
     )
     return ranked[0][1]
+
+
+def _build_fit_score_prompt(
+    *,
+    resume_text: str,
+    title: str,
+    company: str,
+    location: str,
+    site: str,
+    date_posted: str,
+    description: str,
+) -> str:
+    trimmed_description = (description or "").strip()
+    if len(trimmed_description) > 12000:
+        trimmed_description = trimmed_description[:12000] + "\n...[truncated]..."
+
+    return f"""Evaluate this job posting against the candidate's resume. Do NOT write an email draft — only score fit, summarize strengths/gaps, and flag schedule or experience issues.
+
+### Candidate Preferences & Constraints
+- Target level: Entry-to-mid level IT Executive, IT Support Executive, IT Officer, IT Support Engineer, Junior System Administrator, Desktop Support Executive, or closely related IT infrastructure/support roles.
+- Preferred schedule: Monday-Friday office hours or hybrid roles (the candidate has weekend postgraduate classes, so weekday schedules are strongly preferred).
+- Preferred locations: Selangor, Kuala Lumpur, Cyberjaya, Shah Alam, Rawang, or Petaling Jaya, Malaysia.
+- Penalize the score and explicitly flag in `schedule_flag` if the job mentions:
+  - mandatory weekend shifts (e.g., Saturday/Sunday work, 5.5-day or 6-day workweeks, retail/mall weekend coverage)
+  - 24/7 rotational shifts or heavy/frequent after-hours on-call duties
+  - senior-level 5+ years of experience requirements
+- If none of those concerns appear, set `schedule_flag` to exactly `"OK"`.
+
+### Candidate Resume
+{resume_text}
+
+### Job Posting
+- Title: {title}
+- Company: {company or "Unknown Company"}
+- Location: {location or "Not specified"}
+- Source: {site or "Unknown"}
+- Date Posted: {date_posted or "Not specified"}
+- Description:
+{trimmed_description or "(No description provided)"}
+"""
 
 
 def _build_evaluation_prompt(
@@ -443,28 +515,13 @@ class JobMatcher:
         if remaining > 0:
             time.sleep(remaining)
 
-    def evaluate_job(
+    def _call_structured(
         self,
+        prompt: str,
+        schema_cls: type[_SchemaT],
         *,
-        title: str,
-        company: str,
-        location: str,
-        site: str,
-        date_posted: str,
-        description: str,
-    ) -> JobEvaluation:
-        """Score a job posting and generate a tailored application email via Gemini."""
-        prompt = _build_evaluation_prompt(
-            resume_text=self.resume_text,
-            title=title,
-            company=company,
-            location=location,
-            site=site,
-            date_posted=date_posted,
-            description=description,
-            sender_name=self.sender_name,
-        )
-
+        system_instruction: str = _SYSTEM_INSTRUCTION,
+    ) -> _SchemaT:
         last_exc: Exception | None = None
         attempt = 0
         while attempt < self.max_retries:
@@ -474,7 +531,7 @@ class JobMatcher:
                 self._last_call_ts = time.monotonic()
                 interaction: Any = self._client.interactions.create(
                     model=self.model,
-                    system_instruction=_SYSTEM_INSTRUCTION,
+                    system_instruction=system_instruction,
                     input=prompt,
                     store=False,
                     timeout=self.timeout_seconds,
@@ -482,13 +539,13 @@ class JobMatcher:
                     response_format={
                         "type": "text",
                         "mime_type": "application/json",
-                        "schema": JobEvaluation.model_json_schema(),
+                        "schema": schema_cls.model_json_schema(),
                     },
                 )
                 output_text = getattr(interaction, "output_text", None) or ""
                 if not output_text.strip():
                     raise ValueError("Gemini returned an empty response body.")
-                return JobEvaluation.model_validate_json(output_text)
+                return schema_cls.model_validate_json(output_text)
             except Exception as exc:
                 last_exc = exc
                 if _is_daily_quota_exhausted(exc):
@@ -531,3 +588,56 @@ class JobMatcher:
 
         assert last_exc is not None
         raise last_exc
+
+    def score_job_only(
+        self,
+        *,
+        title: str,
+        company: str,
+        location: str,
+        site: str,
+        date_posted: str,
+        description: str,
+    ) -> JobFitScore:
+        """Score a job posting against the resume without generating an email draft."""
+        prompt = _build_fit_score_prompt(
+            resume_text=self.resume_text,
+            title=title,
+            company=company,
+            location=location,
+            site=site,
+            date_posted=date_posted,
+            description=description,
+        )
+        return self._call_structured(
+            prompt,
+            JobFitScore,
+            system_instruction=_SCORE_SYSTEM_INSTRUCTION,
+        )
+
+    def evaluate_job(
+        self,
+        *,
+        title: str,
+        company: str,
+        location: str,
+        site: str,
+        date_posted: str,
+        description: str,
+    ) -> JobEvaluation:
+        """Score a job posting and generate a tailored application email via Gemini."""
+        prompt = _build_evaluation_prompt(
+            resume_text=self.resume_text,
+            title=title,
+            company=company,
+            location=location,
+            site=site,
+            date_posted=date_posted,
+            description=description,
+            sender_name=self.sender_name,
+        )
+        return self._call_structured(
+            prompt,
+            JobEvaluation,
+            system_instruction=_SYSTEM_INSTRUCTION,
+        )
