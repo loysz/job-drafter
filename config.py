@@ -21,6 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 PLACEHOLDER_API_KEY = "your_gemini_api_key_here"
 PLACEHOLDER_SERPAPI_KEY = "your_serpapi_key_here"
+PLACEHOLDER_SHEET_ID = "your_google_sheet_id_here"
 
 # Default fast, balanced Gemini model supported by google-genai >= 3.8.0.
 # Alternatives you can set via GEMINI_MODEL in .env:
@@ -210,6 +211,10 @@ class Settings:
         default_factory=lambda: list(DEFAULT_EXCLUDED_TITLE_KEYWORDS)
     )
     proxies: list[str] = field(default_factory=list)
+    resume_text_env: str = ""
+    google_sheet_id: str = ""
+    google_service_account_json: str = ""
+    max_evaluations: int = 25
 
 
 def _resolve_resume_path() -> Path:
@@ -256,6 +261,12 @@ def load_settings(
         if not raw_serpapi_key or raw_serpapi_key.lower() == PLACEHOLDER_SERPAPI_KEY
         else raw_serpapi_key
     )
+    raw_sheet_id = (os.getenv("GOOGLE_SHEET_ID") or "").strip()
+    google_sheet_id = (
+        ""
+        if not raw_sheet_id or raw_sheet_id.lower() == PLACEHOLDER_SHEET_ID
+        else raw_sheet_id
+    )
 
     return Settings(
         gemini_api_key=api_key,
@@ -286,6 +297,12 @@ def load_settings(
             "EXCLUDED_TITLE_KEYWORDS", DEFAULT_EXCLUDED_TITLE_KEYWORDS
         ),
         proxies=_env_proxies("PROXIES"),
+        resume_text_env=(os.getenv("RESUME_TEXT") or "").strip(),
+        google_sheet_id=google_sheet_id,
+        google_service_account_json=(
+            os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") or ""
+        ).strip(),
+        max_evaluations=_env_int("MAX_EVALUATIONS", 25),
     )
 
 

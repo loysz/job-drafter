@@ -226,6 +226,13 @@ def parse_resume_pdf(pdf_path: Path) -> str:
     return combined
 
 
+def load_resume_text(settings: Settings) -> str:
+    """Return resume text from `RESUME_TEXT` env var (CI/cloud) or parse local PDF."""
+    if settings.resume_text_env.strip():
+        return settings.resume_text_env.strip()
+    return parse_resume_pdf(settings.resume_path)
+
+
 def _is_junk_email(email: str) -> bool:
     lower = email.lower().strip().strip(".,;:!?()[]<>\"'")
     if "@" not in lower:
