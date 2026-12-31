@@ -15,7 +15,7 @@
 
 ## What It Does
 
-- **Searches major job sites together** — Checks **Indeed**, **LinkedIn**, and **Glassdoor** for recent posts. If one site blocks requests or fails, the others keep running.
+- **Searches major job sites together** — Checks **Indeed**, **LinkedIn**, and **MauKerja Malaysia** (plus optional **Google Jobs** via free SerpAPI key) for recent posts. If one site fails or blocks requests, the others keep running.
 - **Skips duplicates and wrong job levels** — Remembers jobs it already checked (even reposts) and skips titles like *Senior*, *Manager*, *Lead*, *Director*, or *Intern* before using your AI quota.
 - **Scores each job & warns about tough schedules** — Gives each job a `1–10` fit score based on your resume and flags posts that mention weekend work, 5.5/6-day weeks, 24/7 shifts, or 5+ years of experience.
 - **Writes honest, natural emails** — Creates a short 120–180 word email using **only** real skills and experience from your PDF resume (no fake or exaggerated claims).
@@ -164,7 +164,8 @@ python main.py --max-drafts 10
 | `HOURS_OLD` | `72` | Only check jobs posted within this many hours |
 | `RESULTS_PER_QUERY` | `15` | Max listings fetched per site, title, and location search |
 | `COUNTRY_INDEED` | `Malaysia` | Country filter used for Indeed |
-| `JOB_SITES` | `indeed,linkedin` | Job websites to search (`seek` = JobStreet MY, `google` = Google Jobs may need a proxy) |
+| `JOB_SITES` | `indeed,linkedin,maukerja` | Job sites to search (`google` uses SerpAPI if set; `seek` = JobStreet MY may need proxy) |
+| `SERPAPI_KEY` | *(blank)* | Optional free SerpAPI key (`serpapi.com`) for automated Google Jobs Malaysia results |
 | `SEARCH_TERMS` | IT Executive & support roles | Job titles to search (comma-separated) |
 | `LOCATIONS` | Selangor, KL, Cyberjaya, Shah Alam | Locations to search (comma-separated) |
 | `EXCLUDED_TITLE_KEYWORDS` | Senior, Lead, Manager, Head, Director, Principal, Architect, Intern, Internship | Title words to skip automatically |

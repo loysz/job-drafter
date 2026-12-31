@@ -20,6 +20,7 @@ from dotenv import load_dotenv, set_key
 BASE_DIR = Path(__file__).resolve().parent
 
 PLACEHOLDER_API_KEY = "your_gemini_api_key_here"
+PLACEHOLDER_SERPAPI_KEY = "your_serpapi_key_here"
 
 # Default fast, balanced Gemini model supported by google-genai >= 3.8.0.
 # Alternatives you can set via GEMINI_MODEL in .env:
@@ -31,7 +32,8 @@ FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_RESUME_FILENAME = "resume.pdf"
 
 # Glassdoor does not support Country.MALAYSIA in python-jobspy 1.5.0.
-DEFAULT_SITES = ["indeed", "linkedin"]
+# MauKerja is handled natively via public search cards (HTTP 200).
+DEFAULT_SITES = ["indeed", "linkedin", "maukerja"]
 
 DEFAULT_SEARCH_TERMS = [
     "IT Executive",
@@ -178,6 +180,7 @@ class Settings:
     gemini_api_key: str
     gemini_model: str
     sender_name: str
+    serpapi_key: str
 
     min_score: int
     max_drafts: int
@@ -247,11 +250,18 @@ def load_settings(
 
     raw_api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     api_key = "" if is_placeholder_api_key(raw_api_key) else raw_api_key
+    raw_serpapi_key = (os.getenv("SERPAPI_KEY") or "").strip()
+    serpapi_key = (
+        ""
+        if not raw_serpapi_key or raw_serpapi_key.lower() == PLACEHOLDER_SERPAPI_KEY
+        else raw_serpapi_key
+    )
 
     return Settings(
         gemini_api_key=api_key,
         gemini_model=(os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL,
         sender_name=(os.getenv("SENDER_NAME") or "").strip(),
+        serpapi_key=serpapi_key,
         min_score=_env_int("MIN_SCORE", 7),
         max_drafts=_env_int("MAX_DRAFTS", 10),
         hours_old=_env_int("HOURS_OLD", 72),

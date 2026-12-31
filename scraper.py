@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import json
 import logging
 import random
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import pandas as pd
@@ -286,6 +288,279 @@ class LinkedInDetailFetcher:
         return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _slugify_maukerja_part(text: str) -> str:
+    """Convert a role or Malaysian location name into a MauKerja URL slug."""
+    cleaned = re.sub(r",\s*malaysia\s*$", "", (text or "").strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", cleaned.lower()).strip("-")
+    return cleaned
+
+
+def _parse_json_label_list(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(data, list):
+        return ""
+    labels = [
+        str(item.get("label", "")).strip()
+        for item in data
+        if isinstance(item, dict) and str(item.get("label", "")).strip()
+    ]
+    return ", ".join(labels)
+
+
+def scrape_maukerja_jobs(
+    settings: Settings,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[ScrapedJob], int]:
+    """Scrape public MauKerja Malaysia search cards (`HTTP 200`, no detail page fetches)."""
+    loc_slugs: list[str] = []
+    for loc in settings.locations:
+        slug = _slugify_maukerja_part(loc)
+        if slug and slug not in loc_slugs:
+            loc_slugs.append(slug)
+    if not loc_slugs:
+        loc_slugs = ["kuala-lumpur", "shah-alam", "petaling-jaya", "subang-jaya"]
+    loc_param = ",".join(loc_slugs)
+
+    jobs: list[ScrapedJob] = []
+    seen_urls: set[str] = set()
+    errors = 0
+    total = max(1, len(settings.search_terms))
+    proxies = None
+    if settings.proxies:
+        chosen = settings.proxies[0].strip()
+        if "://" not in chosen:
+            chosen = f"http://{chosen}"
+        proxies = {"http": chosen, "https": chosen}
+
+    for idx, term in enumerate(settings.search_terms, start=1):
+        term_slug = _slugify_maukerja_part(term)
+        if not term_slug:
+            continue
+        if on_progress is not None:
+            on_progress(
+                idx - 1,
+                total,
+                f"Scraping maukerja: '{term}' ({idx}/{total})",
+            )
+        if idx > 1:
+            time.sleep(random.uniform(1.5, 2.5))
+
+        url = f"https://www.maukerja.my/en/jobsearch/{term_slug}-jobs-in-{loc_param}"
+        logger.info("[SCRAPE] site=maukerja | query=%r | url=%s", term, url)
+        try:
+            resp = requests.get(
+                url, headers=_LINKEDIN_HEADERS, proxies=proxies, timeout=15
+            )
+        except Exception as exc:
+            errors += 1
+            logger.warning("[WARN] MauKerja request failed for %r: %s", term, exc)
+            continue
+
+        if resp.status_code != 200:
+            errors += 1
+            logger.warning(
+                "[WARN] MauKerja returned HTTP %d for %r — skipping.",
+                resp.status_code,
+                term,
+            )
+            continue
+
+        lower_html = resp.text.lower()
+        if any(m in lower_html for m in ("cf-turnstile", "just a moment", "verify you are human")):
+            errors += 1
+            logger.warning("[WARN] MauKerja requested verification — stopping MauKerja this run.")
+            break
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        cards = soup.find_all("mkrb-job-card")
+        added = 0
+        for card in cards:
+            title = str(card.get("job-title") or "").strip()
+            if not title:
+                continue
+            company = str(card.get("company") or "").strip()
+            location = _parse_json_label_list(card.get("locations")) or ", ".join(
+                settings.locations[:2]
+            )
+            job_types = _parse_json_label_list(card.get("job-types"))
+            salary = str(card.get("salary") or "").strip()
+            highlight = str(card.get("highlight") or "").strip()
+            href = str(card.get("href") or "").strip()
+            if href and href.startswith("/"):
+                href = f"https://www.maukerja.my{href}"
+
+            posted_raw = card.get("posted-at")
+            date_posted = ""
+            if posted_raw:
+                try:
+                    ts_ms = int(str(posted_raw).strip())
+                    date_posted = datetime.fromtimestamp(
+                        ts_ms / 1000.0, tz=timezone.utc
+                    ).strftime("%Y-%m-%d")
+                except (TypeError, ValueError, OSError):
+                    date_posted = ""
+
+            ct_hash = compute_company_title_hash(company, title)
+            norm_url = normalize_job_url(href, fallback_hash=ct_hash)
+            if norm_url in seen_urls:
+                continue
+            seen_urls.add(norm_url)
+
+            desc_lines = [
+                f"Role: {title}",
+                f"Company: {company or 'Unknown'}",
+                f"Location: {location or 'Not specified'}",
+            ]
+            if job_types:
+                desc_lines.append(f"Job Type: {job_types}")
+            if salary:
+                desc_lines.append(f"Salary: {salary}")
+            if highlight:
+                desc_lines.append(f"Highlight: {highlight}")
+            desc_lines.append("Source: MauKerja Malaysia")
+
+            jobs.append(
+                ScrapedJob(
+                    title=title,
+                    company=company,
+                    location=location,
+                    site="maukerja",
+                    date_posted=date_posted,
+                    job_url=href or norm_url,
+                    description="\n".join(desc_lines),
+                    raw_emails="",
+                    normalized_url=norm_url,
+                    company_title_hash=ct_hash,
+                )
+            )
+            added += 1
+        logger.info("[SCRAPE] -> %d new MauKerja cards parsed.", added)
+
+    if on_progress is not None:
+        on_progress(total, total, f"Selesai MauKerja ({len(jobs)} iklan).")
+    return jobs, errors
+
+
+def scrape_google_jobs_serpapi(
+    settings: Settings,
+    hours_old: int | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[ScrapedJob], int]:
+    """Fetch Google Jobs Malaysia listings via the official SerpAPI endpoint."""
+    if not settings.serpapi_key:
+        return [], 0
+
+    effective_hours_old = settings.hours_old if hours_old is None else hours_old
+    if effective_hours_old <= 24:
+        chips = "date_posted:today"
+    elif effective_hours_old <= 72:
+        chips = "date_posted:3days"
+    elif effective_hours_old <= 168:
+        chips = "date_posted:week"
+    else:
+        chips = "date_posted:month"
+
+    jobs: list[ScrapedJob] = []
+    seen_urls: set[str] = set()
+    errors = 0
+    pairs = [
+        (term, loc)
+        for term in settings.search_terms
+        for loc in settings.locations
+    ]
+    total = max(1, len(pairs))
+    stop_early = False
+
+    for idx, (term, loc) in enumerate(pairs, start=1):
+        if stop_early:
+            break
+        if on_progress is not None:
+            on_progress(
+                idx - 1,
+                total,
+                f"Scraping Google Jobs (SerpAPI): '{term}' in '{loc}'",
+            )
+        if idx > 1:
+            time.sleep(1.0)
+
+        params = {
+            "engine": "google_jobs",
+            "q": f"{term} {loc}",
+            "gl": "my",
+            "hl": "en",
+            "chips": chips,
+            "api_key": settings.serpapi_key,
+        }
+        try:
+            resp = requests.get(
+                "https://serpapi.com/search.json", params=params, timeout=20
+            )
+        except Exception as exc:
+            errors += 1
+            logger.warning("[WARN] SerpAPI error for %r in %r: %s", term, loc, exc)
+            continue
+
+        if resp.status_code in {401, 403, 429}:
+            errors += 1
+            logger.warning(
+                "[WARN] SerpAPI returned HTTP %d — stopping Google Jobs queries this run.",
+                resp.status_code,
+            )
+            stop_early = True
+            continue
+        if resp.status_code != 200:
+            errors += 1
+            logger.warning("[WARN] SerpAPI HTTP %d for %r", resp.status_code, term)
+            continue
+
+        payload = resp.json()
+        for item in payload.get("jobs_results") or []:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            company = str(item.get("company_name") or "").strip()
+            location = str(item.get("location") or loc).strip()
+            description = str(item.get("description") or "").strip()
+            extensions = item.get("detected_extensions") or {}
+            date_posted = str(extensions.get("posted_at") or "").strip()
+            apply_opts = item.get("apply_options") or []
+            job_url = ""
+            if apply_opts and isinstance(apply_opts[0], dict):
+                job_url = str(apply_opts[0].get("link") or "").strip()
+            if not job_url:
+                job_url = str(item.get("share_link") or "").strip()
+
+            ct_hash = compute_company_title_hash(company, title)
+            norm_url = normalize_job_url(job_url, fallback_hash=ct_hash)
+            if norm_url in seen_urls:
+                continue
+            seen_urls.add(norm_url)
+
+            jobs.append(
+                ScrapedJob(
+                    title=title,
+                    company=company,
+                    location=location,
+                    site="google_jobs",
+                    date_posted=date_posted,
+                    job_url=job_url or norm_url,
+                    description=description,
+                    raw_emails="",
+                    normalized_url=norm_url,
+                    company_title_hash=ct_hash,
+                )
+            )
+
+    if on_progress is not None:
+        on_progress(total, total, f"Selesai Google Jobs ({len(jobs)} iklan).")
+    return jobs, errors
+
+
 def _polite_sleep(base_seconds: float) -> None:
     if base_seconds <= 0:
         return
@@ -306,9 +581,13 @@ def scrape_all_jobs(
     effective_hours_old = settings.hours_old if hours_old is None else hours_old
     accepted_params = set(inspect.signature(scrape_jobs).parameters.keys())
     active_sites = [s.strip().lower() for s in settings.sites if s and s.strip()]
-    total_queries = max(
-        1, len(active_sites) * len(settings.search_terms) * len(settings.locations)
-    )
+    total_queries = 0
+    for s in active_sites:
+        if s == "maukerja":
+            total_queries += len(settings.search_terms)
+        else:
+            total_queries += len(settings.search_terms) * len(settings.locations)
+    total_queries = max(1, total_queries)
     completed_queries = 0
 
     logger.info(
@@ -324,6 +603,46 @@ def scrape_all_jobs(
     first_request = True
 
     for site_key in active_sites:
+        if site_key == "maukerja":
+            base_done = completed_queries
+            mk_count = len(settings.search_terms)
+
+            def _mk_progress(done: int, _tot: int, msg: str) -> None:
+                if on_progress is not None:
+                    on_progress(min(base_done + done, total_queries), total_queries, msg)
+
+            mk_jobs, mk_errors = scrape_maukerja_jobs(settings, on_progress=_mk_progress)
+            result.jobs.extend(mk_jobs)
+            result.errors += mk_errors
+            result.queries_attempted += mk_count
+            completed_queries += mk_count
+            continue
+
+        if site_key == "google" and settings.serpapi_key:
+            base_done = completed_queries
+            g_count = len(settings.search_terms) * len(settings.locations)
+
+            def _g_progress(done: int, _tot: int, msg: str) -> None:
+                if on_progress is not None:
+                    on_progress(min(base_done + done, total_queries), total_queries, msg)
+
+            g_jobs, g_errors = scrape_google_jobs_serpapi(
+                settings,
+                hours_old=effective_hours_old,
+                on_progress=_g_progress,
+            )
+            result.jobs.extend(g_jobs)
+            result.errors += g_errors
+            result.queries_attempted += g_count
+            completed_queries += g_count
+            continue
+
+        if site_key == "google" and not settings.serpapi_key:
+            logger.info(
+                "[SCRAPE] site=google has no SERPAPI_KEY — falling back to JobSpy "
+                "(add a free SERPAPI_KEY in .env / GUI sidebar for reliable Google Jobs Malaysia)."
+            )
+
         for search_term in settings.search_terms:
             if site_key in disabled_sites:
                 completed_queries += len(settings.locations)

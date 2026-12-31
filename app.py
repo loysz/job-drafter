@@ -53,11 +53,11 @@ DEFAULT_MODEL_OPTIONS = [
     "gemini-3.5-flash-lite",
     "gemini-4-neon",
 ]
-ALL_JOB_SITES = ["indeed", "linkedin", "seek", "google", "glassdoor"]
+ALL_JOB_SITES = ["indeed", "linkedin", "maukerja", "google", "seek", "glassdoor"]
 _SITE_HELP_TEXT = (
-    "indeed & linkedin paling stabil untuk Malaysia; "
-    "seek = JobStreet MY, google = Google Jobs (mungkin perlu proxy); "
-    "glassdoor tidak sokong Malaysia."
+    "indeed, linkedin & maukerja berjalan terus secara percuma untuk Malaysia; "
+    "google perlukan SerpAPI Key percuma (di bawah) untuk hasil penuh; "
+    "seek = JobStreet MY (mungkin perlu proxy); glassdoor tidak sokong Malaysia."
 )
 MODE_REVIEW = "Review & Pilih Dulu (Preview & Edit sebelum masuk Gmail Drafts)"
 MODE_AUTODRAFT = "1-Klik Auto-Draft Terus (Terus buat Gmail Drafts — tak pernah auto-hantar)"
@@ -737,7 +737,8 @@ def _render_sidebar(settings: Settings) -> None:
             sites_input = st.multiselect(
                 "Portal Kerja",
                 options=ALL_JOB_SITES,
-                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ["indeed", "linkedin"],
+                default=[s for s in settings.sites if s in ALL_JOB_SITES]
+                or ["indeed", "linkedin", "maukerja"],
                 help=_SITE_HELP_TEXT,
             )
             search_terms_input = st.text_area(
@@ -757,6 +758,13 @@ def _render_sidebar(settings: Settings) -> None:
                 placeholder="Contoh: http://user:pass@host:port",
                 help="Tak wajib diisi. Guna hanya jika anda ada proxy sendiri untuk kurangkan had LinkedIn 429.",
             )
+            serpapi_input = st.text_input(
+                "SerpAPI Key (Pilihan — untuk Google Jobs automatik)",
+                value=settings.serpapi_key,
+                type="password",
+                placeholder="Pilihan: percuma di serpapi.com",
+                help="Jika diisi, portal 'google' akan guna endpoint rasmi Google Jobs Malaysia (SerpAPI) untuk tarik hasil penuh.",
+            )
 
             submitted = st.form_submit_button(
                 "Simpan Tetapan (Save Settings)",
@@ -774,10 +782,11 @@ def _render_sidebar(settings: Settings) -> None:
                     "MAX_DRAFTS": str(int(max_drafts_input)),
                     "HOURS_OLD": str(int(hours_old_input)),
                     "RESULTS_PER_QUERY": str(int(results_input)),
-                    "JOB_SITES": ",".join(sites_input or ["indeed", "linkedin"]),
+                    "JOB_SITES": ",".join(sites_input or ["indeed", "linkedin", "maukerja"]),
                     "SEARCH_TERMS": ",".join(cleaned_terms or settings.search_terms),
                     "LOCATIONS": "; ".join(cleaned_locations or settings.locations),
                     "PROXIES": proxies_input.strip(),
+                    "SERPAPI_KEY": serpapi_input.strip(),
                 }
                 save_env_updates(updates)
                 st.success("Tetapan berjaya disimpan ke .env!")
@@ -1182,23 +1191,34 @@ def _render_manual_jd_tab(settings: Settings) -> None:
     )
 
     st.markdown("**Pautan Pantas Carian IT Executive (Selangor / KL):**")
-    l1, l2, l3, l4 = st.columns(4)
-    l1.link_button(
+    r1_a, r1_b, r1_c = st.columns(3)
+    r1_a.link_button(
+        "Google Jobs MY",
+        "https://www.google.com/search?q=IT+Executive+jobs+Selangor+Kuala+Lumpur&ibp=htl;jobs",
+        width="stretch",
+    )
+    r1_b.link_button(
+        "MauKerja MY",
+        "https://www.maukerja.my/en/jobsearch/it-executive-jobs-in-kuala-lumpur,shah-alam,petaling-jaya,subang-jaya",
+        width="stretch",
+    )
+    r1_c.link_button(
         "JobStreet MY",
         "https://my.jobstreet.com/it-executive-jobs/in-Selangor?daterange=3",
         width="stretch",
     )
-    l2.link_button(
+    r2_a, r2_b, r2_c = st.columns(3)
+    r2_a.link_button(
         "MYFutureJobs",
         "https://candidates.myfuturejobs.gov.my/search-jobs?what=IT%20Executive&where=Selangor",
         width="stretch",
     )
-    l3.link_button(
+    r2_b.link_button(
         "Hiredly",
         "https://my.hiredly.com/jobs?search=IT%20Executive",
         width="stretch",
     )
-    l4.link_button(
+    r2_c.link_button(
         "Ricebowl",
         "https://www.ricebowl.my/jobsearch/it-executive-jobs-in-selangor",
         width="stretch",
@@ -1676,7 +1696,8 @@ def main() -> None:
             quick_sites = st.multiselect(
                 "Portal",
                 options=ALL_JOB_SITES,
-                default=[s for s in settings.sites if s in ALL_JOB_SITES] or ["indeed", "linkedin"],
+                default=[s for s in settings.sites if s in ALL_JOB_SITES]
+                or ["indeed", "linkedin", "maukerja"],
                 key="quick_sites",
                 help=_SITE_HELP_TEXT,
             )
@@ -1775,7 +1796,7 @@ def main() -> None:
         [
             f"Review & Buat Gmail Draft ({len(pending_review_rows)})",
             f"Manual Apply ({len(manual_rows)})",
-            "JobStreet / MYFutureJobs",
+            "Portal Malaysia / Paste JD",
             f"Gmail Drafts Siap ({len(drafted_rows)})",
             f"Sejarah & Semua Kerja ({len(all_rows)})",
             "Log Aktiviti",
