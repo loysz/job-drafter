@@ -172,6 +172,21 @@ class JobFitScore(BaseModel):
     )
 
 
+class JobEmailDraft(BaseModel):
+    """Short, simple English job application email returned by Gemini."""
+
+    email_subject: str = Field(
+        description="Short, clear subject line such as 'Application for <Job Title> - <Company>'."
+    )
+    email_body: str = Field(
+        description=(
+            "Short, simple English plain-text application email (75-110 words, 3 brief "
+            "paragraphs). Friendly, easy to read on a phone, no corporate jargon or Markdown. "
+            "Use only genuine skills and experience from the resume, and mention the attached resume."
+        )
+    )
+
+
 class JobEvaluation(BaseModel):
     """Structured evaluation and application email draft returned by Gemini."""
 
@@ -347,6 +362,49 @@ def _build_fit_score_prompt(
 """
 
 
+def _build_simple_email_prompt(
+    *,
+    resume_text: str,
+    title: str,
+    company: str,
+    location: str,
+    description: str,
+    sender_name: str,
+) -> str:
+    sign_off_rule = (
+        f"Sign off simply using '{sender_name}' plus phone/email from the resume if available."
+        if sender_name
+        else "Sign off simply using the candidate's name and phone/email from the resume."
+    )
+    trimmed_description = (description or "").strip()
+    if len(trimmed_description) > 6000:
+        trimmed_description = trimmed_description[:6000] + "\n...[truncated]..."
+
+    return f"""Write a short, simple, friendly job application email in plain English.
+
+### Rules
+- Keep it **75-110 words** total so the candidate can read it in 10 seconds before sending.
+- Use **simple, everyday English** (avoid stiff buzzwords or long formal sentences).
+- Structure it in 3 short paragraphs:
+  1. Say hello and state the job title you are applying for at {company or "the company"}.
+  2. Mention 2-3 real matching skills or experiences from the resume below.
+  3. Mention that your resume is attached and thank them politely.
+- Plain text only (no Markdown, no bold text, no bullet symbols).
+- NEVER invent skills, certifications, or years of experience not in the resume.
+- {sign_off_rule}
+
+### Candidate Resume
+{resume_text}
+
+### Job Details
+- Title: {title}
+- Company: {company or "Unknown Company"}
+- Location: {location or "Malaysia"}
+- Description:
+{trimmed_description or "(No detailed description available)"}
+"""
+
+
 def _build_evaluation_prompt(
     *,
     resume_text: str,
@@ -382,7 +440,8 @@ def _build_evaluation_prompt(
 - If none of those concerns appear, set `schedule_flag` to exactly `"OK"`.
 
 ### Email Drafting Rules
-- Write `email_body` as a natural, concise 120-180 word English application email in plain text (no Markdown bolding, headings, or bullet symbols).
+- Write `email_body` as a short, simple English application email (80-120 words, plain text, no Markdown).
+- Keep sentences clear, natural, and easy to read — avoid stiff corporate buzzwords.
 - Reference ONLY genuine skills, experience, projects, education, and certifications explicitly listed in the resume below. Do NOT invent skills, tools, or exaggerate years of experience.
 - Mention that the resume is attached for consideration.
 - {sign_off_rule}
@@ -620,6 +679,29 @@ class JobMatcher:
             prompt,
             JobFitScore,
             system_instruction=_SCORE_SYSTEM_INSTRUCTION,
+        )
+
+    def draft_simple_email(
+        self,
+        *,
+        title: str,
+        company: str,
+        location: str,
+        description: str,
+    ) -> JobEmailDraft:
+        """Generate a short, simple English plain-text application email via Gemini."""
+        prompt = _build_simple_email_prompt(
+            resume_text=self.resume_text,
+            title=title,
+            company=company,
+            location=location,
+            description=description,
+            sender_name=self.sender_name,
+        )
+        return self._call_structured(
+            prompt,
+            JobEmailDraft,
+            system_instruction=_SYSTEM_INSTRUCTION,
         )
 
     def evaluate_job(

@@ -446,12 +446,44 @@ def scrape_maukerja_jobs(
     return jobs, errors
 
 
+def _build_google_jobs_queries(settings: Settings) -> list[str]:
+    """Group search terms into a small quota-safe set of Google Jobs OR queries."""
+    cap = max(1, int(getattr(settings, "serpapi_max_queries", 3) or 3))
+    terms = [t.strip() for t in settings.search_terms if t and t.strip()]
+    if not terms:
+        terms = ["IT Executive"]
+
+    # Pick concise top Malaysian locations so queries stay readable and broad.
+    locs: list[str] = []
+    for raw_loc in settings.locations:
+        short = re.sub(r",\s*malaysia\s*$", "", raw_loc.strip(), flags=re.IGNORECASE).strip()
+        if short and short not in locs:
+            locs.append(short)
+        if len(locs) >= 2:
+            break
+    loc_suffix = " ".join(locs) if locs else "Selangor Kuala Lumpur"
+
+    # Distribute terms evenly across at most `cap` OR-joined queries.
+    group_count = min(cap, len(terms))
+    groups: list[list[str]] = [[] for _ in range(group_count)]
+    for idx, term in enumerate(terms):
+        groups[idx % group_count].append(term)
+
+    queries: list[str] = []
+    for grp in groups:
+        if len(grp) == 1:
+            queries.append(f"{grp[0]} {loc_suffix}")
+        else:
+            queries.append(f"{' OR '.join(grp)} {loc_suffix}")
+    return queries
+
+
 def scrape_google_jobs_serpapi(
     settings: Settings,
     hours_old: int | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[ScrapedJob], int]:
-    """Fetch Google Jobs Malaysia listings via the official SerpAPI endpoint."""
+    """Fetch Google Jobs Malaysia listings via SerpAPI using compact quota-safe queries."""
     if not settings.serpapi_key:
         return [], 0
 
@@ -468,29 +500,27 @@ def scrape_google_jobs_serpapi(
     jobs: list[ScrapedJob] = []
     seen_urls: set[str] = set()
     errors = 0
-    pairs = [
-        (term, loc)
-        for term in settings.search_terms
-        for loc in settings.locations
-    ]
-    total = max(1, len(pairs))
+    queries = _build_google_jobs_queries(settings)
+    total = max(1, len(queries))
     stop_early = False
+    default_loc = ", ".join(settings.locations[:2]) or "Selangor, Malaysia"
 
-    for idx, (term, loc) in enumerate(pairs, start=1):
+    for idx, query_str in enumerate(queries, start=1):
         if stop_early:
             break
         if on_progress is not None:
             on_progress(
                 idx - 1,
                 total,
-                f"Scraping Google Jobs (SerpAPI): '{term}' in '{loc}'",
+                f"Scraping Google Jobs (SerpAPI {idx}/{total}): '{query_str}'",
             )
         if idx > 1:
             time.sleep(1.0)
 
+        logger.info("[SCRAPE] site=google | query=%r | chips=%s", query_str, chips)
         params = {
             "engine": "google_jobs",
-            "q": f"{term} {loc}",
+            "q": query_str,
             "gl": "my",
             "hl": "en",
             "chips": chips,
@@ -502,7 +532,7 @@ def scrape_google_jobs_serpapi(
             )
         except Exception as exc:
             errors += 1
-            logger.warning("[WARN] SerpAPI error for %r in %r: %s", term, loc, exc)
+            logger.warning("[WARN] SerpAPI error for %r: %s", query_str, exc)
             continue
 
         if resp.status_code in {401, 403, 429}:
@@ -515,19 +545,24 @@ def scrape_google_jobs_serpapi(
             continue
         if resp.status_code != 200:
             errors += 1
-            logger.warning("[WARN] SerpAPI HTTP %d for %r", resp.status_code, term)
+            logger.warning("[WARN] SerpAPI HTTP %d for %r", resp.status_code, query_str)
             continue
 
         payload = resp.json()
+        added = 0
         for item in payload.get("jobs_results") or []:
             title = str(item.get("title") or "").strip()
             if not title:
                 continue
             company = str(item.get("company_name") or "").strip()
-            location = str(item.get("location") or loc).strip()
+            location = str(item.get("location") or default_loc).strip()
             description = str(item.get("description") or "").strip()
             extensions = item.get("detected_extensions") or {}
             date_posted = str(extensions.get("posted_at") or "").strip()
+            via_raw = str(item.get("via") or "").strip()
+            via = re.sub(r"^via\s+", "", via_raw, flags=re.IGNORECASE).strip()
+            site_label = f"google ({via})" if via else "google_jobs"
+
             apply_opts = item.get("apply_options") or []
             job_url = ""
             if apply_opts and isinstance(apply_opts[0], dict):
@@ -546,7 +581,7 @@ def scrape_google_jobs_serpapi(
                     title=title,
                     company=company,
                     location=location,
-                    site="google_jobs",
+                    site=site_label,
                     date_posted=date_posted,
                     job_url=job_url or norm_url,
                     description=description,
@@ -555,6 +590,8 @@ def scrape_google_jobs_serpapi(
                     company_title_hash=ct_hash,
                 )
             )
+            added += 1
+        logger.info("[SCRAPE] -> %d new Google Jobs listings added.", added)
 
     if on_progress is not None:
         on_progress(total, total, f"Selesai Google Jobs ({len(jobs)} iklan).")

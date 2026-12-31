@@ -263,23 +263,138 @@ def search_linkedin_hiring_posts(
     return found_jobs
 
 
+_GENERIC_COMPANY_WORDS = frozenset(
+    {
+        "sdn",
+        "bhd",
+        "berhad",
+        "malaysia",
+        "group",
+        "holdings",
+        "holding",
+        "solutions",
+        "solution",
+        "services",
+        "service",
+        "systems",
+        "system",
+        "technologies",
+        "technology",
+        "tech",
+        "construction",
+        "contruction",
+        "engineering",
+        "distribution",
+        "supply",
+        "food",
+        "fresh",
+        "frozen",
+        "asia",
+        "pacific",
+        "global",
+        "management",
+        "international",
+        "industries",
+        "industry",
+        "automation",
+        "robot",
+        "support",
+        "digital",
+        "enterprise",
+        "enterprises",
+        "trading",
+        "marketing",
+        "resources",
+        "consulting",
+        "network",
+        "networks",
+        "inc",
+        "ltd",
+        "llc",
+        "pte",
+        "corp",
+        "corporation",
+        "company",
+        "the",
+        "and",
+    }
+)
+
+_FOREIGN_TLDS = frozenset(
+    {
+        ".co.uk",
+        ".uk",
+        ".com.au",
+        ".au",
+        ".ca",
+        ".nz",
+        ".in",
+        ".za",
+        ".de",
+        ".fr",
+        ".nl",
+    }
+)
+
+
+def _company_distinctive_tokens(company: str) -> list[str]:
+    raw_tokens = re.findall(r"[a-z0-9]{3,}", (company or "").lower())
+    distinctive = [t for t in raw_tokens if t not in _GENERIC_COMPANY_WORDS]
+    if distinctive:
+        return distinctive
+    return [t for t in raw_tokens if t not in {"sdn", "bhd", "berhad", "the", "and"}]
+
+
+def _has_foreign_tld(email: str) -> bool:
+    domain = email.lower().split("@", 1)[-1].strip()
+    return any(domain.endswith(tld) for tld in _FOREIGN_TLDS)
+
+
+def _matches_company(
+    company: str,
+    *,
+    email: str = "",
+    url: str = "",
+    text: str = "",
+) -> bool:
+    """Return True when the company's distinctive token(s) clearly match the candidate hit."""
+    tokens = _company_distinctive_tokens(company)
+    if not tokens:
+        return False
+
+    email_domain = email.lower().split("@", 1)[-1].strip() if "@" in email else ""
+    url_lower = (url or "").lower()
+    text_lower = (text or "").lower()
+
+    # Check if the email's domain, page URL, or snippet/title explicitly names the company.
+    if email_domain and any(tok in email_domain for tok in tokens):
+        return True
+    if url_lower and any(tok in url_lower for tok in tokens):
+        return True
+    if text_lower and any(re.search(rf"\b{re.escape(tok)}", text_lower) for tok in tokens):
+        return True
+    return False
+
+
 def find_company_hr_email(
     company: str,
     country: str = "Malaysia",
 ) -> tuple[str | None, str]:
-    """Search across 3 progressive web angles for a company's valid HR email address.
+    """Search across 3 progressive web angles for a verified company HR email address.
 
-    Angles tried in order (stopping immediately on the first HR-priority email):
+    Angles tried in order (stopping immediately on the first verified HR-priority email):
       1. Official career/contact pages (snippets + fetching up to 3 pages).
-      2. Public LinkedIn hiring posts mentioning the company.
+      2. Public LinkedIn hiring posts explicitly mentioning the company.
       3. Web-wide search targeting `"hr@" OR "careers@" OR "career@" OR "recruit@"`.
 
+    Rejects unrelated companies and foreign-TLD generic fallbacks for Malaysia.
     Returns `(email, source_url)` or `(None, "")`.
     """
     cleaned_company = (company or "").strip()
     if cleaned_company.lower() in _GENERIC_COMPANIES or len(cleaned_company) < 2:
         return (None, "")
 
+    is_malaysia = country.strip().lower() == "malaysia"
     fallback_email: tuple[str, str] | None = None
 
     # Angle 1: Official company career/contact pages.
@@ -289,7 +404,16 @@ def find_company_hr_email(
         for item in results_official:
             snippet_text = f"{item['title']}\n{item['body']}"
             em = extract_application_email(snippet_text)
-            if em and is_hr_priority_email(em):
+            if (
+                em
+                and is_hr_priority_email(em)
+                and _matches_company(
+                    cleaned_company,
+                    email=em,
+                    url=item["href"],
+                    text=snippet_text,
+                )
+            ):
                 return (em, item["href"])
 
         candidates = [
@@ -318,8 +442,23 @@ def find_company_hr_email(
             email = extract_application_email(extracted_text)
             if not email:
                 continue
+            if not _matches_company(
+                cleaned_company,
+                email=email,
+                url=page_url,
+                text=extracted_text[:600],
+            ):
+                continue
             if is_hr_priority_email(email):
+                if is_malaysia and _has_foreign_tld(email) and not _matches_company(
+                    cleaned_company, text=extracted_text[:400]
+                ):
+                    continue
                 return (email, page_url)
+
+            # Reject foreign-TLD generic emails for Malaysian companies.
+            if is_malaysia and _has_foreign_tld(email):
+                continue
 
             # Keep a generic email on the same company domain only as secondary fallback.
             page_host = (urlparse(page_url).netloc or "").lower().lstrip("www.")
@@ -329,18 +468,31 @@ def find_company_hr_email(
             ):
                 fallback_email = (email, page_url)
 
-    # Angle 2: Public LinkedIn hiring posts by/about that company.
+    # Angle 2: Public LinkedIn hiring posts explicitly mentioning the company.
     time.sleep(1.0)
     query_linkedin = f'site:linkedin.com/posts "{cleaned_company}" hiring resume'
     results_linkedin = _web_search(query_linkedin, max_results=6)
     for item in results_linkedin:
         snippet_text = f"{item['title']}\n{item['body']}"
+        if not _matches_company(
+            cleaned_company,
+            url=item["href"],
+            text=snippet_text,
+        ):
+            continue
         em = extract_application_email(snippet_text)
         if not em:
             continue
-        if is_hr_priority_email(em):
+        if is_malaysia and _has_foreign_tld(em):
+            continue
+        if is_hr_priority_email(em) and _matches_company(
+            cleaned_company,
+            email=em,
+            url=item["href"],
+            text=snippet_text,
+        ):
             return (em, item["href"])
-        if fallback_email is None:
+        if fallback_email is None and _matches_company(cleaned_company, email=em):
             fallback_email = (em, item["href"])
 
     # Angle 3: Web-wide HR/careers email pattern search.
@@ -350,7 +502,16 @@ def find_company_hr_email(
     for item in results_wide:
         snippet_text = f"{item['title']}\n{item['body']}"
         em = extract_application_email(snippet_text)
-        if em and is_hr_priority_email(em):
+        if not em or not is_hr_priority_email(em):
+            continue
+        if is_malaysia and _has_foreign_tld(em):
+            continue
+        if _matches_company(
+            cleaned_company,
+            email=em,
+            url=item["href"],
+            text=snippet_text,
+        ):
             return (em, item["href"])
 
     return fallback_email if fallback_email is not None else (None, "")

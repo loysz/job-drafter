@@ -215,6 +215,10 @@ class Settings:
     google_sheet_id: str = ""
     google_service_account_json: str = ""
     max_evaluations: int = 25
+    gmail_token_json_env: str = ""
+    resume_pdf_b64: str = ""
+    resume_filename_env: str = ""
+    serpapi_max_queries: int = 3
 
 
 def _resolve_resume_path() -> Path:
@@ -303,6 +307,10 @@ def load_settings(
             os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") or ""
         ).strip(),
         max_evaluations=_env_int("MAX_EVALUATIONS", 25),
+        gmail_token_json_env=(os.getenv("GMAIL_TOKEN_JSON") or "").strip(),
+        resume_pdf_b64=(os.getenv("RESUME_PDF_B64") or "").strip(),
+        resume_filename_env=(os.getenv("RESUME_FILENAME") or "").strip(),
+        serpapi_max_queries=max(1, _env_int("SERPAPI_MAX_QUERIES", 3)),
     )
 
 

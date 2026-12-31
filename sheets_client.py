@@ -40,6 +40,7 @@ GOOD_JOBS_HEADERS = [
     "Link Iklan",
     "Portal",
     "DedupKey",
+    "Draf Email",
 ]
 
 SEEN_HEADERS = [
@@ -159,7 +160,7 @@ class GoogleSheetsTracker:
             logger.info("[SHEETS] Created missing tab(s): %d", len(add_requests))
 
         for title, headers, last_col in (
-            (GOOD_JOBS_TAB, GOOD_JOBS_HEADERS, "M"),
+            (GOOD_JOBS_TAB, GOOD_JOBS_HEADERS, "N"),
             (SEEN_TAB, SEEN_HEADERS, "I"),
         ):
             header_range = f"'{title}'!A1:{last_col}1"
@@ -220,7 +221,7 @@ class GoogleSheetsTracker:
             return 0
         self._service.spreadsheets().values().append(
             spreadsheetId=self.sheet_id,
-            range=f"'{GOOD_JOBS_TAB}'!A:M",
+            range=f"'{GOOD_JOBS_TAB}'!A:N",
             valueInputOption="USER_ENTERED",
             insertDataOption="INSERT_ROWS",
             body={"values": rows},
@@ -245,7 +246,7 @@ class GoogleSheetsTracker:
         resp = (
             self._service.spreadsheets()
             .values()
-            .get(spreadsheetId=self.sheet_id, range=f"'{GOOD_JOBS_TAB}'!A2:M")
+            .get(spreadsheetId=self.sheet_id, range=f"'{GOOD_JOBS_TAB}'!A2:N")
             .execute()
         )
         missing: list[dict[str, Any]] = []
@@ -263,6 +264,64 @@ class GoogleSheetsTracker:
                     }
                 )
         return missing
+
+    def load_good_jobs_needing_draft(self) -> list[dict[str, Any]]:
+        """Return rows with a valid `Email HR` and Status `Baru` needing a draft."""
+        resp = (
+            self._service.spreadsheets()
+            .values()
+            .get(spreadsheetId=self.sheet_id, range=f"'{GOOD_JOBS_TAB}'!A2:N")
+            .execute()
+        )
+        items: list[dict[str, Any]] = []
+        for offset, row in enumerate(resp.get("values", []), start=2):
+            status = str(row[2]).strip() if len(row) > 2 else ""
+            title = str(row[3]).strip() if len(row) > 3 else ""
+            company = str(row[4]).strip() if len(row) > 4 else ""
+            location = str(row[5]).strip() if len(row) > 5 else ""
+            email = str(row[7]).strip() if len(row) > 7 else ""
+            fit_summary = str(row[9]).strip() if len(row) > 9 else ""
+            draft_text = str(row[13]).strip() if len(row) > 13 else ""
+            if status in ("", "Baru") and "@" in email:
+                items.append(
+                    {
+                        "row_number": offset,
+                        "title": title,
+                        "company": company,
+                        "location": location,
+                        "email": email,
+                        "fit_summary": fit_summary,
+                        "status": status,
+                        "draft_text": draft_text,
+                        "has_draft_text": bool(draft_text),
+                    }
+                )
+        return items
+
+    def update_draft_result(
+        self,
+        row_number: int,
+        *,
+        status: str | None = None,
+        draft_text: str | None = None,
+    ) -> None:
+        """Update `Status` (C) and/or `Draf Email` (N) on a specific row without touching others."""
+        if row_number < 2:
+            raise ValueError(f"Invalid sheet row_number: {row_number}")
+        if status is not None:
+            self._service.spreadsheets().values().update(
+                spreadsheetId=self.sheet_id,
+                range=f"'{GOOD_JOBS_TAB}'!C{row_number}",
+                valueInputOption="USER_ENTERED",
+                body={"values": [[status.strip()]]},
+            ).execute()
+        if draft_text is not None:
+            self._service.spreadsheets().values().update(
+                spreadsheetId=self.sheet_id,
+                range=f"'{GOOD_JOBS_TAB}'!N{row_number}",
+                valueInputOption="RAW",
+                body={"values": [[draft_text.strip()]]},
+            ).execute()
 
     def update_hr_email(self, row_number: int, email: str, source: str) -> None:
         """Update only `Email HR` (H) and `Sumber Email HR` (I) on a specific row."""

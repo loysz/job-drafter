@@ -1,14 +1,17 @@
-"""Daily auto-runner syncing Malaysian IT jobs into Google Sheets.
+"""Daily auto-runner syncing Malaysian IT jobs into Google Sheets + Gmail Drafts.
 
 Designed for GitHub Actions (runs daily at 8:00 AM MYT / 00:00 UTC) and local CLI:
-  1. Scrape recent jobs (`indeed`, `linkedin`, `maukerja`, optional `google` via SerpAPI)
+  1. Scrape recent jobs (`indeed`, `linkedin`, `google` via SerpAPI, optional `maukerja`)
      plus public LinkedIn hiring posts.
   2. Deduplicate against rows already stored in Google Sheets (`Kerja Bagus` & `Seen`).
   3. Filter out senior / intern / non-IT titles before calling Gemini.
-  4. Score fit ONLY (1-10, summary, schedule flag) using Gemini — no email drafts.
-  5. For jobs meeting MIN_SCORE, extract HR email from JD or search across 3 web angles.
-  6. Append good jobs to `Kerja Bagus` and all processed jobs to `Seen`.
-  7. Optionally backfill missing HR emails for existing rows in `Kerja Bagus`.
+  4. Score fit (1-10, summary, schedule flag) using Gemini.
+  5. For jobs meeting MIN_SCORE, extract HR email from JD or search across 3 web angles
+     with strict company-name matching.
+  6. For good jobs WITH an HR email: write a short, simple English email draft (75-110 words)
+     into the `Draf Email` column, and (when Gmail OAuth token is configured) create a
+     DRAFT-ONLY Gmail Draft with PDF resume attached (`Status = 'Draft Gmail Siap'`).
+  7. Jobs WITHOUT an HR email stay `Status = 'Baru'` with clickable link for portal / Easy Apply.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from config import Settings, load_settings
+from drafter import GmailDrafter
 from matcher import (
     DailyQuotaExhaustedError,
     JobMatcher,
@@ -52,6 +56,48 @@ def _today_myt() -> str:
     return datetime.now(_MYT_TZ).strftime("%Y-%m-%d")
 
 
+def _try_init_gmail_drafter(
+    settings: Settings,
+    *,
+    interactive: bool = False,
+) -> GmailDrafter | None:
+    """Initialize a non-interactive GmailDrafter if token and PDF resume are available."""
+    has_token = bool(settings.gmail_token_json_env) or settings.token_path.is_file()
+    has_pdf = bool(settings.resume_pdf_b64) or settings.resume_path.is_file()
+    if not has_token or not has_pdf:
+        logger.info(
+            "[INFO] Gmail token or PDF resume not configured (token=%s, pdf=%s) — "
+            "saving short email drafts to Google Sheets only.",
+            has_token,
+            has_pdf,
+        )
+        return None
+    return GmailDrafter(
+        credentials_path=settings.credentials_path,
+        token_path=settings.token_path,
+        resume_path=settings.resume_path if settings.resume_path.is_file() else None,
+        token_json_env=settings.gmail_token_json_env,
+        resume_pdf_b64=settings.resume_pdf_b64,
+        resume_filename=settings.resume_filename_env,
+        interactive=interactive,
+    )
+
+
+def _format_draft_cell(subject: str, body: str) -> str:
+    return f"Subject: {subject.strip()}\n\n{body.strip()}"
+
+
+def _parse_draft_cell(text: str, fallback_subject: str) -> tuple[str, str]:
+    cleaned = (text or "").strip()
+    if cleaned.lower().startswith("subject:"):
+        first_line, _, rest = cleaned.partition("\n")
+        subj = first_line.split(":", 1)[1].strip() or fallback_subject
+        body = rest.strip()
+        if body:
+            return subj, body
+    return fallback_subject, cleaned
+
+
 def _print_summary(stats: dict[str, int], *, dry_run: bool) -> None:
     mode_label = "DRY RUN (no Sheet writes)" if dry_run else "LIVE GOOGLE SHEETS SYNC"
     print("\n" + "=" * 54)
@@ -65,6 +111,8 @@ def _print_summary(stats: dict[str, int], *, dry_run: bool) -> None:
     print(f"  Low score skipped     : {stats['low_score']}")
     print(f"  HR emails found (web) : {stats['hr_found_web']}")
     print(f"  Backfilled HR emails  : {stats['hr_backfilled']}")
+    print(f"  Short emails drafted  : {stats['emails_drafted']}")
+    print(f"  Gmail Drafts created  : {stats['drafts_created']}")
     print(f"  Deferred (max evals)  : {stats['deferred_eval']}")
     print(f"  Errors                : {stats['errors']}")
     print("=" * 54 + "\n")
@@ -78,10 +126,13 @@ def run_sheets_sync(
     include_li_posts: bool = True,
     backfill_hr: bool = False,
     max_hr_lookups: int = 15,
+    create_drafts: bool = False,
+    max_drafts: int | None = None,
     dry_run: bool = False,
     tracker: GoogleSheetsTracker | None = None,
+    gmail_drafter: GmailDrafter | None = None,
 ) -> dict[str, int]:
-    """Run one scrape -> filter -> score-only -> HR lookup -> Google Sheets sync cycle."""
+    """Run one scrape -> filter -> score -> HR lookup -> draft -> Google Sheets sync cycle."""
     stats: dict[str, int] = {
         "scraped_raw": 0,
         "duplicates": 0,
@@ -92,6 +143,8 @@ def run_sheets_sync(
         "low_score": 0,
         "hr_found_web": 0,
         "hr_backfilled": 0,
+        "emails_drafted": 0,
+        "drafts_created": 0,
         "errors": 0,
     }
 
@@ -99,10 +152,17 @@ def run_sheets_sync(
     effective_max_evals = max(
         0, int(max_evals if max_evals is not None else settings.max_evaluations)
     )
+    effective_max_drafts = max(
+        0, int(max_drafts if max_drafts is not None else settings.max_drafts)
+    )
     today_str = _today_myt()
 
     resume_text = load_resume_text(settings)
     logger.info("[OK] Loaded resume text (%d chars).", len(resume_text))
+
+    active_drafter = gmail_drafter
+    if create_drafts and active_drafter is None and not dry_run:
+        active_drafter = _try_init_gmail_drafter(settings, interactive=False)
 
     active_tracker = tracker
     if active_tracker is None and not dry_run:
@@ -159,6 +219,38 @@ def run_sheets_sync(
     matcher: JobMatcher | None = None
     li_fetcher = LinkedInDetailFetcher(proxies=settings.proxies)
     quota_exhausted = False
+
+    def _get_matcher() -> JobMatcher:
+        nonlocal matcher
+        if matcher is None:
+            matcher = JobMatcher(settings, resume_text)
+        return matcher
+
+    def _attempt_gmail_draft(to_email: str, subject: str, body: str) -> bool:
+        nonlocal active_drafter
+        if (
+            not create_drafts
+            or active_drafter is None
+            or dry_run
+            or stats["drafts_created"] >= effective_max_drafts
+        ):
+            return False
+        try:
+            draft_id = active_drafter.create_draft(
+                to_email=to_email,
+                subject=subject,
+                body=body,
+            )
+            stats["drafts_created"] += 1
+            logger.info("[DRAFT] Created Gmail Draft (%s) -> %s", draft_id, to_email)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[WARN] Gmail Draft creation failed (%s) — disabling Gmail Drafts for rest of run.",
+                exc,
+            )
+            active_drafter = None
+            return False
 
     for job in all_raw_jobs:
         if (
@@ -219,11 +311,8 @@ def run_sheets_sync(
                 description = fetched_desc
                 extracted_email = extracted_email or extract_application_email(description)
 
-        if matcher is None:
-            matcher = JobMatcher(settings, resume_text)
-
         try:
-            fit = matcher.score_job_only(
+            fit = _get_matcher().score_job_only(
                 title=job.title,
                 company=job.company,
                 location=job.location,
@@ -291,12 +380,45 @@ def run_sheets_sync(
                     found_src,
                 )
 
+        row_status = "Baru"
+        draft_cell_text = ""
+        if extracted_email and create_drafts and not quota_exhausted:
+            try:
+                email_draft = _get_matcher().draft_simple_email(
+                    title=job.title,
+                    company=job.company,
+                    location=job.location,
+                    description=description or fit_summary,
+                )
+                draft_cell_text = _format_draft_cell(
+                    email_draft.email_subject, email_draft.email_body
+                )
+                stats["emails_drafted"] += 1
+                if _attempt_gmail_draft(
+                    extracted_email,
+                    email_draft.email_subject,
+                    email_draft.email_body,
+                ):
+                    row_status = "Draft Gmail Siap"
+            except DailyQuotaExhaustedError as exc:
+                logger.warning(
+                    "[WARN] Gemini daily quota exhausted while drafting email: %s", exc
+                )
+                quota_exhausted = True
+            except Exception as exc:
+                logger.warning(
+                    "[WARN] Failed drafting short email for '%s @ %s': %s",
+                    job.title,
+                    job.company,
+                    exc,
+                )
+
         stats["good_jobs"] += 1
         good_rows.append(
             [
                 today_str,
                 score,
-                "Baru",
+                row_status,
                 job.title,
                 job.company,
                 job.location,
@@ -307,6 +429,7 @@ def run_sheets_sync(
                 job.job_url,
                 job.site,
                 job.company_title_hash,
+                draft_cell_text,
             ]
         )
         seen_rows.append(
@@ -323,11 +446,12 @@ def run_sheets_sync(
             ]
         )
         logger.info(
-            "[GOOD] %d/10 | %s @ %s | email=%s",
+            "[GOOD] %d/10 | %s @ %s | email=%s | status=%s",
             score,
             job.title,
             job.company or "Unknown",
             extracted_email or "-",
+            row_status,
         )
 
     if dry_run:
@@ -382,13 +506,76 @@ def run_sheets_sync(
                         found_email,
                     )
 
+        if create_drafts and not quota_exhausted:
+            draft_candidates = active_tracker.load_good_jobs_needing_draft()
+            # Cap existing-row backfill drafting per run to protect Gemini Free Tier.
+            handled_existing = 0
+            for item in draft_candidates:
+                if handled_existing >= 5:
+                    break
+                if item["has_draft_text"] and active_drafter is None:
+                    continue
+                if stats["drafts_created"] >= effective_max_drafts and active_drafter is not None:
+                    break
+
+                row_number = int(item["row_number"])
+                title = str(item["title"])
+                company = str(item["company"])
+                location = str(item["location"])
+                email = str(item["email"])
+                fallback_subject = f"Application for {title} - {company or 'Application'}"
+
+                if item["has_draft_text"]:
+                    subj, body = _parse_draft_cell(item["draft_text"], fallback_subject)
+                    new_draft_text = None
+                else:
+                    try:
+                        email_draft = _get_matcher().draft_simple_email(
+                            title=title,
+                            company=company,
+                            location=location,
+                            description=str(item["fit_summary"]),
+                        )
+                    except DailyQuotaExhaustedError as exc:
+                        logger.warning(
+                            "[WARN] Gemini daily quota exhausted during draft backfill: %s",
+                            exc,
+                        )
+                        quota_exhausted = True
+                        break
+                    except Exception as exc:
+                        logger.warning(
+                            "[WARN] Failed backfill draft for row %d (%s): %s",
+                            row_number,
+                            company,
+                            exc,
+                        )
+                        continue
+                    subj = email_draft.email_subject
+                    body = email_draft.email_body
+                    new_draft_text = _format_draft_cell(subj, body)
+                    stats["emails_drafted"] += 1
+
+                handled_existing += 1
+                new_status = (
+                    "Draft Gmail Siap"
+                    if _attempt_gmail_draft(email, subj, body)
+                    else None
+                )
+                if new_status is not None or new_draft_text is not None:
+                    active_tracker.update_draft_result(
+                        row_number,
+                        status=new_status,
+                        draft_text=new_draft_text,
+                    )
+
     _print_summary(stats, dry_run=dry_run)
     return stats
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync recent IT jobs into Google Sheets (score-only + web HR lookup)."
+        description="Sync recent IT jobs into Google Sheets + short Gmail Drafts."
     )
     parser.add_argument(
         "--hours-old",
@@ -419,9 +606,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum company web lookups during --backfill-hr (default: 15).",
     )
     parser.add_argument(
+        "--create-drafts",
+        action="store_true",
+        help="Draft short simple-English emails for jobs with HR emails (and save to Gmail Drafts if token set).",
+    )
+    parser.add_argument(
+        "--max-drafts",
+        type=int,
+        default=None,
+        help="Override MAX_DRAFTS cap per run.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run scraping and scoring without writing to Google Sheets.",
+        help="Run scraping and scoring without writing to Google Sheets or Gmail.",
     )
     return parser.parse_args(argv)
 
@@ -443,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
             include_li_posts=(not args.no_linkedin_posts),
             backfill_hr=args.backfill_hr,
             max_hr_lookups=max(0, int(args.max_hr_lookups)),
+            create_drafts=args.create_drafts,
+            max_drafts=args.max_drafts,
             dry_run=args.dry_run,
         )
     except Exception as exc:

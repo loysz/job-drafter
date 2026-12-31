@@ -6,7 +6,12 @@
 ![Gemini AI](https://img.shields.io/badge/Gemini%20AI-google--genai-4285F4?logo=google&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-**Job Drafter** runs automatically in the cloud every morning at **8:00 AM Malaysia Time** (via free **GitHub Actions**), finds fresh IT jobs, scores how well each job fits your resume using **Google Gemini AI**, searches the web for each company's HR email, and saves the results straight into a clean **Google Sheet** you can open on both your **phone and PC**.
+- **GitHub Actions** runs daily at **8:00 AM Malaysia Time**:
+  - Searches **Indeed**, **LinkedIn**, **Google Jobs Malaysia via SerpAPI** (3 smart queries/day — brings in **MauKerja**, **Hiredly**, **LinkedIn**, etc.), and public LinkedIn hiring posts.
+  - Filters out duplicates & senior/intern/non-IT roles, then scores fit (`1–10`) with **Gemini AI**.
+  - Finds verified company HR emails across 3 web angles (strictly rejecting unrelated companies & foreign-TLD fallbacks).
+  - For good jobs **with an HR email**: writes a **short, simple English email (75–110 words)** into the **`Draf Email`** column and creates a **Gmail Draft with your PDF resume attached** (DRAFT-ONLY — never sends automatically!).
+  - For good jobs **without an HR email**: saves them as `Baru` with the clickable link so you can apply easily via LinkedIn / JobStreet / MYFutureJobs / Indeed.
 
 No black terminal windows, no `.vbs` launchers, and no "Stop Server" buttons — just open the Google Sheets app on your phone whenever you want to check new jobs!
 
@@ -89,7 +94,11 @@ In your repo **Settings → Secrets and variables → Actions → New repository
 | `RESUME_TEXT` | Plain text copied from your PDF resume (keeps your PDF off GitHub) |
 | `GOOGLE_SHEET_ID` | Your Google Sheet ID |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | Full contents of the downloaded Service Account JSON file |
-| `SERPAPI_KEY` | *(Optional)* Free SerpAPI key for automated Google Jobs Malaysia results |
+| `SERPAPI_KEY` | *(Optional)* Free SerpAPI key for automated Google Jobs Malaysia (includes MauKerja, Hiredly, etc.) |
+| `GMAIL_TOKEN_JSON` | *(Optional)* Contents of `token.json` from `python drafter.py --auth-only` to auto-create **Gmail Drafts** |
+| `RESUME_PDF_B64` | *(Optional)* Base64 string of your PDF resume for Gmail Draft attachments |
+| `RESUME_FILENAME` | *(Optional)* Attachment filename shown to HR (e.g. `Resume.pdf`) |
+| `SENDER_NAME` | *(Optional)* Your full name for the email sign-off |
 
 ### Step 4: Done!
 - GitHub Actions runs automatically every day at **8:00 AM MYT** (`0 0 * * *` UTC).
